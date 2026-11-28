@@ -1,5 +1,5 @@
 /* 邮汇 Service Worker：静态资源缓存 + 离线外壳 */
-const CACHE = 'youhui-shell-v1';
+const CACHE = 'youhui-shell-v2';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();
@@ -19,10 +19,14 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // 不缓存 API 响应（含凭据/邮件数据）
-  if (url.pathname.startsWith('/api/')) return;
-  // 不缓存 mail-frame（含用户邮件内容）
-  if (url.pathname === '/mail-frame') return;
+  // 不缓存 API、OAuth/身份回调、MCP 端点及隔离邮件正文
+  if (
+    url.pathname.startsWith('/api/') ||
+    url.pathname.startsWith('/oauth/') ||
+    url.pathname.startsWith('/identity/') ||
+    url.pathname === '/mcp' ||
+    url.pathname === '/mail-frame'
+  ) return;
 
   // hash 版本化资源 → cache-first（immutable）
   if (/-[0-9a-f]{12}\.(?:js|css|png|ico|webmanifest)$/.test(url.pathname)) {

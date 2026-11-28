@@ -8,16 +8,16 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/youhui-favicon-32-db585dae104d.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/youhui-touch-icon-b222de5879d2.png">
   <link rel="manifest" href="/youhui-site-4b9015c3c807.webmanifest">
-  <script>try{var _t=localStorage.getItem('youhui_theme');if(_t==='dark'||(!_t&&matchMedia('(prefers-color-scheme: dark)').matches))document.documentElement.setAttribute('data-theme','dark')}catch(e){}</script>
+  <script src="/theme-init-85b398cb8bc2.js"></script>
   <title>邮汇 · 邮箱工作台</title>
   <link rel="stylesheet" href="/style-2d7a5452757e.css">
-  <link rel="stylesheet" href="/redesign-theme-d945f98d786e.css">
+  <link rel="stylesheet" href="/redesign-theme-611ddd8de0fb.css">
   <link rel="stylesheet" href="/brand-icon-8631112507a5.css">
-  <script src="/mail-list-cache-f126d93b8f75.js" defer></script>
+  <script src="/mail-list-cache-8bdcd4bc47fd.js" defer></script>
   <script src="/message-context-actions-d7ff3ca0c130.js" defer></script>
   <script src="/mail-list-filters-06534b7dd654.js" defer></script>
-  <script src="/i18n-en-e4ab214277f6.js" defer></script>
-  <script src="/app-37bce8278b37.js" defer></script>
+  <script src="/i18n-en-36deb12d17d1.js" defer></script>
+  <script src="/app-12c6593a3ad7.js" defer></script>
 </head>
 <body>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -41,7 +41,7 @@
         <button class="external-login-button" type="button" data-external-login="cloudflare"><span class="external-login-mark cloudflare-mark">CF</span><span>使用 Cloudflare Access 登录</span></button>
       </div>
       <p class="auth-foot">凭据加密保存在这台应用服务器 · 连接前会验证 IMAP 与 SMTP</p>
-      <button type="button" class="button button-quiet" data-lang-toggle style="margin:0 auto 6px;display:block">EN</button>
+      <button type="button" class="button button-quiet auth-lang-toggle" data-lang-toggle>EN</button>
     </div>
   </section>
 
@@ -67,6 +67,11 @@
       <div id="accountNav" class="account-nav"></div>
       <div class="sidebar-spacer"></div>
       <div id="connectionHint" class="connection-hint"><span class="status-dot"></span><span>IMAP / SMTP · TLS 加密</span></div>
+      <div class="sidebar-prefs">
+        <button type="button" class="button button-quiet sidebar-pref-btn" data-lang-toggle title="Language / 语言">EN</button>
+        <button type="button" class="button button-quiet sidebar-pref-btn" data-theme-toggle title="深色 / 浅色模式">🌙</button>
+      </div>
+      <button id="scheduledNavButton" class="nav-item" type="button"><span class="nav-icon">⏱</span><span>定时邮件</span></button>
       <button id="manageAccountsButton" class="nav-item settings-item"><span class="nav-icon">⚙</span><span>设置</span></button>
       <div class="sidebar-bottom"><span class="avatar avatar-small">邮</span><div><strong>私人工作台</strong><small>单用户 · 需密码解锁</small></div><button id="logoutButton" class="icon-button logout-button" title="锁定工作台" aria-label="锁定工作台">↪</button></div>
     </aside>
@@ -77,11 +82,11 @@
         <button id="mobileMenu" class="icon-button mobile-menu" aria-label="打开菜单">☰</button>
         <div class="crumb"><span class="crumb-kicker">邮箱</span><span class="crumb-divider">/</span><strong id="currentFolderTitle">收件箱</strong></div>
         <div class="topbar-actions">
-          <div class="search-box"><span class="search-icon">⌕</span><input id="searchInput" type="search" placeholder="搜索邮件、发件人…" autocomplete="off"><kbd>↵</kbd></div>
+          <div class="search-box"><span class="search-icon">⌕</span><input id="searchInput" type="search" placeholder="搜索邮件、发件人…" autocomplete="off"><select id="searchScope" class="search-scope" aria-label="搜索范围"><option value="all">全部</option><option value="subject">主题</option><option value="from">发件人</option></select><kbd>↵</kbd></div>
           <button id="refreshButton" class="icon-button refresh-button" title="刷新邮件" aria-label="刷新邮件">⟳</button>
-  <button id="langToggle" type="button" class="icon-button" data-lang-toggle title="Language / 语言">EN</button>
-  <button id="themeToggle" type="button" class="icon-button" data-theme-toggle title="Dark / Light mode">🌙</button>
-  <button id="aiToggleButton" class="ai-launcher" type="button" aria-controls="aiChatPanel" aria-expanded="false"><span aria-hidden="true">✦</span><span>AI 助手</span></button>
+          <button id="langToggle" type="button" class="icon-button topbar-pref-btn" data-lang-toggle title="Language / 语言">EN</button>
+          <button id="themeToggle" type="button" class="icon-button topbar-pref-btn" data-theme-toggle title="深色 / 浅色模式" aria-pressed="false">🌙</button>
+          <button id="aiToggleButton" class="ai-launcher" type="button" aria-controls="aiChatPanel" aria-expanded="false"><span aria-hidden="true">✦</span><span>AI 助手</span></button>
           <button id="topAddButton" class="top-add-button"><span>＋</span> 添加邮箱</button>
         </div>
       </header>
@@ -91,7 +96,7 @@
         <section id="listPane" class="list-pane">
           <div class="list-toolbar">
             <div class="list-heading"><h1 id="listTitle">收件箱</h1><span id="messageCount" class="count-pill">—</span></div>
-            <div class="list-tools"><select id="accountFilter" aria-label="筛选邮箱"><option value="all">所有邮箱</option></select><button id="sortButton" class="icon-button small-tool" title="按时间排序">↕</button><button id="threadButton" class="icon-button small-tool" title="Thread view / 会话视图">💬</button><button id="markAllReadButton" class="icon-button small-tool" title="全部标为已读" aria-label="全部标为已读">✓✓</button></div>
+            <div class="list-tools"><select id="accountFilter" aria-label="筛选邮箱"><option value="all">所有邮箱</option></select><button id="selectModeButton" class="icon-button small-tool" title="批量选择" aria-label="批量选择" aria-pressed="false">☑</button><button id="sortButton" class="icon-button small-tool" title="按时间排序（最新在前）" aria-pressed="false">↕</button><button id="threadButton" class="icon-button small-tool" title="会话视图" aria-pressed="false">💬</button><button id="markAllReadButton" class="icon-button small-tool" title="全部标为已读" aria-label="全部标为已读">✓✓</button><button id="emptyFolderButton" class="icon-button small-tool hidden" title="清空当前文件夹" aria-label="清空当前文件夹">⌫</button></div>
           </div>
           <div id="listFilterTabs" class="list-filter-tabs" role="group" aria-label="筛选当前已加载邮件">
             <button class="active" type="button" data-list-filter="all" aria-pressed="true">全部</button>
@@ -99,6 +104,20 @@
             <button type="button" data-list-filter="verification" aria-pressed="false">验证码</button>
             <button type="button" data-list-filter="attachments" aria-pressed="false">含附件</button>
             <span class="filter-scope-note" title="仅筛选当前已加载的邮件">当前页</span>
+          </div>
+          <div id="batchBar" class="batch-bar hidden" role="region" aria-label="批量邮件操作">
+            <span id="batchCount" class="batch-count">已选 0 封</span>
+            <div class="batch-actions">
+              <button type="button" data-batch-action="select-all">全选</button>
+              <button type="button" data-batch-action="read">已读</button>
+              <button type="button" data-batch-action="unread">未读</button>
+              <button type="button" data-batch-action="star">星标</button>
+              <button type="button" data-batch-action="archive">归档</button>
+              <button type="button" data-batch-action="spam">垃圾</button>
+              <button type="button" data-batch-action="move">移动</button>
+              <button type="button" data-batch-action="delete" class="batch-danger">删除</button>
+              <button type="button" data-batch-action="cancel">取消</button>
+            </div>
           </div>
           <div id="syncBanner" class="sync-banner hidden"></div>
           <div id="messageList" class="message-list"></div>
@@ -109,6 +128,8 @@
           <div id="listPagination" class="list-pagination hidden"><button id="prevPage" class="button button-quiet">← 较新</button><span id="pageLabel">第 1 页</span><button id="nextPage" class="button button-quiet">较早 →</button></div>
         </section>
 
+        <div id="listResizer" class="list-resizer" role="separator" aria-orientation="vertical" aria-label="调整列表宽度" tabindex="0"></div>
+
         <section id="detailPane" class="detail-pane empty-detail">
           <div class="detail-placeholder"><div class="placeholder-icon">✉</div><h2>选一封邮件开始阅读</h2><p>你的邮件会安全地从对应邮箱实时读取。</p></div>
         </section>
@@ -117,7 +138,7 @@
     <aside id="aiChatPanel" class="ai-chat-panel hidden" aria-label="AI 邮件助手">
       <div class="ai-chat-header">
         <div><p class="eyebrow">邮汇 AI</p><h2>邮件助手</h2><small id="aiModelStatus">尚未配置模型 API</small></div>
-        <div class="ai-chat-head-actions"><button id="aiSettingsButton" class="icon-button" type="button" aria-label="打开设置中的 AI 助手分区" title="打开设置">⚙</button><button id="aiCloseButton" class="icon-button" type="button" aria-label="关闭 AI 助手" title="关闭">×</button></div>
+        <div class="ai-chat-head-actions"><button id="aiClearChatButton" class="icon-button" type="button" aria-label="清空对话历史" title="清空对话">⌫</button><button id="aiSettingsButton" class="icon-button" type="button" aria-label="打开设置中的 AI 助手分区" title="打开设置">⚙</button><button id="aiCloseButton" class="icon-button" type="button" aria-label="关闭 AI 助手" title="关闭">×</button></div>
       </div>
       <p class="ai-privacy-note">只有你发送消息或点击下方功能时，相关邮件内容才会发给你配置的模型 API；普通聊天不自动附上邮件，附件不会发送。</p>
       <div class="ai-quick-actions">
@@ -132,13 +153,18 @@
         <button id="aiSendButton" class="button button-primary" type="submit">发送</button>
       </form>
     </aside>
+    <button id="composeMinimizedBar" type="button" class="compose-minimized-bar hidden">
+      <span class="compose-minimized-dot" aria-hidden="true"></span>
+      <span id="composeMinimizedLabel">草稿已最小化 · 点击继续编辑</span>
+    </button>
   </div>
 
   <dialog id="accountDialog" class="dialog account-dialog">
-    <div class="dialog-header"><div><p class="eyebrow">ACCOUNT CONNECTION</p><h2>连接邮箱</h2></div><button class="icon-button close-dialog" data-close="accountDialog" aria-label="关闭">×</button></div>
-    <p class="dialog-intro">支持 Gmail、Outlook、Yahoo、iCloud、Fastmail、163、QQ、Zoho 和自定义域名邮箱。每个账户都会先测试收信与发信连接。</p>
+    <div class="dialog-header"><div><p class="eyebrow">ACCOUNT CONNECTION</p><h2 id="accountDialogTitle">连接邮箱</h2></div><button class="icon-button close-dialog" data-close="accountDialog" aria-label="关闭">×</button></div>
+    <p id="accountDialogIntro" class="dialog-intro">支持 Gmail、Outlook、Yahoo、iCloud、Fastmail、163、QQ、Zoho 和自定义域名邮箱。每个账户都会先测试收信与发信连接。</p>
     <form id="accountForm" class="account-form">
-      <div class="form-grid">
+      <input type="hidden" id="accountEditId" value="">
+      <div id="accountProviderRow" class="form-grid">
         <label class="form-field span-two">选择邮箱服务商<select id="providerPreset" name="provider"><option value="custom">自定义 IMAP / SMTP</option><option value="google">Gmail / Google</option><option value="microsoft">Outlook / Microsoft 365</option><option value="yahoo">Yahoo Mail</option><option value="icloud">iCloud Mail</option><option value="fastmail">Fastmail</option><option value="163">网易 163 邮箱</option><option value="126">网易 126 邮箱</option><option value="yeah">网易 Yeah.net</option><option value="qq">QQ 邮箱</option><option value="exmail">腾讯企业邮箱</option><option value="sina">新浪邮箱</option><option value="139">中国移动 139 邮箱</option><option value="189">中国电信 189 邮箱</option><option value="aliyun">阿里企业邮箱</option><option value="zoho">Zoho Mail</option><option value="yandex">Yandex Mail</option><option value="aol">AOL Mail</option></select><small>选择服务商后，如支持 OAuth 会显示授权入口；也可继续手动连接。</small></label>
       </div>
       <div id="oauthChoices" class="oauth-choices hidden">
@@ -150,7 +176,8 @@
         <label class="form-field span-two">显示名称<input name="label" placeholder="例如：个人邮箱"></label>
         <label class="form-field">邮箱地址<input name="email" type="email" required placeholder="name@example.com" autocomplete="email"></label>
         <label class="form-field">登录用户名<input name="username" placeholder="通常与邮箱地址相同" autocomplete="username"></label>
-        <label class="form-field span-two">邮箱密码 / 应用专用密码<input name="password" type="password" required autocomplete="new-password" placeholder="只在本机加密保存，不会回显"><small>例如 Gmail、Yahoo、163、QQ 通常需要在邮箱设置中生成应用专用密码。</small></label>
+        <label class="form-field span-two">邮箱密码 / 应用专用密码<input name="password" type="password" required autocomplete="new-password" placeholder="只在本机加密保存，不会回显"><small id="accountPasswordHint">例如 Gmail、Yahoo、163、QQ 通常需要在邮箱设置中生成应用专用密码。</small></label>
+        <label class="form-field span-two">发信签名（可选）<textarea id="accountSignature" name="signature" rows="2" maxlength="2000" placeholder="写信或回复时自动附加的纯文本签名"></textarea></label>
       </div>
       <div class="protocol-card">
         <div class="protocol-title"><span class="protocol-badge">收</span><div><strong>收件服务器</strong><small>IMAP · 接收和同步邮件</small></div></div>
@@ -176,6 +203,7 @@
         <button id="settingsTabNotifications" type="button" role="tab" aria-selected="false" aria-controls="settingsPanelNotifications" data-settings-tab="notifications">新邮件通知</button>
         <button id="settingsTabOAuth" type="button" role="tab" aria-selected="false" aria-controls="settingsPanelOAuth" data-settings-tab="oauth">OAuth 登录</button>
         <button id="settingsTabMCP" type="button" role="tab" aria-selected="false" aria-controls="settingsPanelMCP" data-settings-tab="mcp">Agent / MCP</button>
+        <button id="settingsTabSecurity" type="button" role="tab" aria-selected="false" aria-controls="settingsPanelSecurity" data-settings-tab="security">安全与设备</button>
         <button id="settingsTabBackup" type="button" role="tab" aria-selected="false" aria-controls="settingsPanelBackup" data-settings-tab="backup">备份与恢复</button>
       </nav>
       <div class="settings-content">
@@ -200,7 +228,8 @@
             <label class="ai-daily-toggle"><input id="aiDailyEnabled" type="checkbox"><span><strong>启用每日自动摘要</strong><small>默认关闭；启用后，邮件摘录会每天自动发送到上述模型 API，并可能产生 API 费用。</small></span></label>
             <div class="ai-daily-options">
               <label class="form-field">摘要范围<select id="aiDailyAccount"><option value="all">所有已连接邮箱</option></select><small>只读最近 24 小时收件箱；最多读取 20 个邮箱、每个邮箱 10 封，合计最多 40 封。附件不会发送，正文会截断。</small></label>
-              <label class="form-field">生成时间（香港时间）<input id="aiDailyTime" type="time" value="08:00"></label>
+              <label class="form-field">生成时间<input id="aiDailyTime" type="time" value="08:00"></label>
+              <label class="form-field span-two">摘要时区<select id="aiDailyTimeZone"><option value="Asia/Shanghai">中国标准时间 (Asia/Shanghai)</option><option value="Asia/Hong_Kong">香港时间 (Asia/Hong_Kong)</option><option value="Asia/Tokyo">东京时间 (Asia/Tokyo)</option><option value="UTC">UTC 协调世界时</option><option value="America/New_York">美国东部时间 (New York)</option><option value="America/Los_Angeles">美国太平洋时间 (Los Angeles)</option><option value="Europe/London">伦敦时间 (London)</option></select></label>
             </div>
             <p class="ai-settings-disclosure">聊天、主动选择的邮件和摘要内容会发送到你填写的模型服务商。对话不会由本应用保存；摘要会加密保存在本应用中，最近 45 天保留。AI 只提供解释和草稿，不会替你发送邮件。</p>
             <div id="aiSettingsStatus" class="ai-settings-status" role="status" aria-live="polite"></div>
@@ -208,8 +237,9 @@
           </form>
         </section>
         <section id="settingsPanelTranslation" class="settings-panel hidden" role="tabpanel" aria-labelledby="settingsTabTranslation" data-settings-panel="translation">
-          <div class="settings-panel-heading"><h3>专用邮件翻译服务</h3><p>选择一个翻译 API；目标语言固定为简体中文，凭据不会显示或回传。</p></div>
+          <div class="settings-panel-heading"><h3>专用邮件翻译服务</h3><p>选择一个翻译 API 并设置默认目标语言；凭据不会显示或回传。</p></div>
           <form id="translationSettingsForm" class="translation-settings-form">
+            <label class="form-field">目标语言<select id="translationTargetLang"><option value="zh">简体中文</option><option value="zh-TW">繁體中文</option><option value="en">English</option><option value="ja">日本語</option><option value="ko">한국어</option></select><small>点击邮件工具栏中的“译”时，将默认翻译为此语言（本机记住选择）。</small></label>
             <label class="form-field">翻译服务商<select id="translationProvider"><option value="niutrans">小牛翻译（Niutrans）</option><option value="google">Google Cloud Translation</option><option value="azure">Azure Translator</option></select><small>只会调用当前选中的服务商。留空密钥表示保留已保存的值。</small></label>
             <div id="translationNiuFields" class="translation-provider-fields" data-translation-provider-fields="niutrans">
               <h4>小牛翻译凭据</h4>
@@ -321,12 +351,29 @@
             <div id="mcpTokenReveal" class="mcp-token-reveal hidden">
               <label class="form-field" for="mcpTokenValue"><span id="mcpTokenScope">新令牌</span>（仅此次显示；关闭设置后会清除）<input id="mcpTokenValue" type="text" readonly autocomplete="off" spellcheck="false"></label>
               <button id="copyMcpToken" class="button button-quiet" type="button">复制令牌</button>
-              <div style="margin-top:12px"><span style="font-size:12px;color:#52636a">MCP 客户端配置（粘贴到 Claude Desktop / Cursor 等的 mcpServers 设置）</span><pre id="mcpConfigPreview" style="background:#f5f7fb;border:1px solid #e9eef0;border-radius:8px;padding:12px;font-size:12px;overflow-x:auto;white-space:pre;margin-top:6px;cursor:pointer" title="点击复制"></pre><button id="copyMcpConfig" class="button button-quiet" type="button">复制 MCP 配置</button></div>
+              <div class="mcp-config-preview-wrap"><span class="mcp-config-preview-label">MCP 客户端配置（粘贴到 Claude Desktop / Cursor 等的 mcpServers 设置）</span><pre id="mcpConfigPreview" class="mcp-config-preview" title="点击复制"></pre><button id="copyMcpConfig" class="button button-quiet" type="button">复制 MCP 配置</button></div>
             </div>
             <div id="mcpSettingsStatus" class="mcp-settings-status" role="status" aria-live="polite"></div>
             <h4>待确认操作</h4>
             <p>Agent 提交的邮件会先显示在这里；你确认后才会发送或移入已删除。</p>
             <div id="mcpApprovalList" class="mcp-approval-list" aria-live="polite"><div class="settings-empty">正在检查待确认操作…</div></div>
+          </div>
+        </section>
+        <section id="settingsPanelSecurity" class="settings-panel hidden" role="tabpanel" aria-labelledby="settingsTabSecurity" data-settings-panel="security">
+          <div class="settings-panel-heading"><h3>工作台安全与已登录设备</h3><p>修改工作台主密码，或查看、注销其他浏览器与移动端会话。</p></div>
+          <form id="passwordChangeForm" class="oauth-config-card security-password-card">
+            <h4>修改工作台密码</h4>
+            <label class="form-field">当前密码<input id="currentWorkPassword" type="password" required autocomplete="current-password" placeholder="输入当前工作台密码"></label>
+            <label class="form-field">新密码<input id="newWorkPassword" type="password" required minlength="12" autocomplete="new-password" placeholder="至少 12 位"></label>
+            <label class="form-field">确认新密码<input id="confirmWorkPassword" type="password" required minlength="12" autocomplete="new-password" placeholder="再次输入新密码"></label>
+            <label class="ai-daily-toggle"><input id="revokeOtherOnPwChange" type="checkbox" checked><span><strong>同时注销其他设备会话</strong><small>修改密码后保留当前登录，令其他已登录设备立即失效。</small></span></label>
+            <div id="passwordChangeStatus" class="ai-settings-status" role="status" aria-live="polite"></div>
+            <div class="dialog-footer"><button id="savePasswordButton" class="button button-primary" type="submit">更新工作台密码</button></div>
+          </form>
+          <div class="oauth-config-card security-sessions-card">
+            <div class="sessions-head"><h4>活跃会话与设备</h4><div class="sessions-head-actions"><button id="refreshSessionsButton" class="button button-quiet" type="button">刷新列表</button><button id="revokeOtherSessionsButton" class="button button-quiet" type="button">注销其他会话</button></div></div>
+            <div id="sessionsList" class="sessions-list"><div class="settings-empty">正在读取会话列表…</div></div>
+            <div id="sessionsStatus" class="ai-settings-status" role="status" aria-live="polite"></div>
           </div>
         </section>
         <section id="settingsPanelBackup" class="settings-panel hidden" role="tabpanel" aria-labelledby="settingsTabBackup" data-settings-panel="backup">
@@ -365,16 +412,32 @@
       <div class="compose-field"><label for="composeFrom">发件账户</label><select id="composeFrom" required></select></div>
       <div class="compose-field"><label for="composeTo">收件人</label><input id="composeTo" type="text" required placeholder="name@example.com"></div>
       <div class="compose-field"><label for="composeCc">抄送</label><input id="composeCc" type="text" placeholder="可选，多个地址用逗号分隔"></div>
+      <div class="compose-field"><label for="composeBcc">密送</label><input id="composeBcc" type="text" placeholder="可选，收件人彼此不可见"></div>
       <div class="compose-field"><label for="composeSubject">主题</label><input id="composeSubject" type="text" placeholder="邮件主题"></div>
       <textarea id="composeBody" class="compose-body" placeholder="写下你想说的话…"></textarea>
       <div class="compose-tools"><label class="attach-button" for="composeFiles">＋ 添加附件<input id="composeFiles" type="file" multiple></label><div id="composeFileList" class="compose-file-list"></div><small>最多 10 个文件，合计不超过 18 MB</small></div>
       <div id="composeError" class="form-error hidden"></div>
-      <div class="compose-schedule-row" style="display:flex;gap:8px;align-items:center;padding:4px 0">
-        <label style="display:flex;gap:6px;align-items:center;cursor:pointer"><input id="scheduleEnabled" type="checkbox" style="accent-color:#0b5c56"><span style="font-size:13px">定时发送</span></label>
-        <input id="scheduleTime" type="datetime-local" style="flex:1;min-width:180px;font-size:13px" disabled>
+      <div class="compose-schedule-row">
+        <label class="compose-schedule-toggle"><input id="scheduleEnabled" type="checkbox"><span>定时发送</span></label>
+        <input id="scheduleTime" class="compose-schedule-input" type="datetime-local" disabled>
+        <button id="viewScheduledButton" class="button button-quiet compose-scheduled-link" type="button">待发队列</button>
       </div>
-      <div class="compose-footer"><span class="compose-from-note">将从所选邮箱通过 SMTP 发送</span><button id="sendButton" class="button button-primary" type="submit"><span>发送邮件</span><span>↗</span></button></div>
+      <div class="compose-footer"><span class="compose-from-note">将从所选邮箱通过 SMTP 发送</span><div class="compose-footer-actions"><button id="saveDraftButton" class="button button-quiet" type="button">存草稿</button><button id="sendButton" class="button button-primary" type="submit"><span>发送邮件</span><span>↗</span></button></div></div>
     </form>
+  </dialog>
+
+  <dialog id="scheduledDialog" class="dialog scheduled-dialog">
+    <div class="dialog-header"><div><p class="eyebrow">SCHEDULED MAIL</p><h2>定时发送队列</h2></div><button class="icon-button close-dialog" data-close="scheduledDialog" aria-label="关闭">×</button></div>
+    <p class="dialog-intro">到时间后会自动通过对应邮箱的 SMTP 发送并写入已发送文件夹；发出前可以随时取消。</p>
+    <div id="scheduledList" class="scheduled-list"></div>
+    <div id="scheduledStatus" class="ai-settings-status" role="status" aria-live="polite"></div>
+  </dialog>
+
+  <dialog id="moveFolderDialog" class="dialog move-folder-dialog">
+    <div class="dialog-header"><div><p class="eyebrow">MOVE TO FOLDER</p><h2>移动到文件夹</h2></div><button class="icon-button close-dialog" data-close="moveFolderDialog" aria-label="关闭">×</button></div>
+    <p id="moveFolderCopy" class="dialog-intro">选择目标文件夹（仅同账户或共同支持的文件夹）：</p>
+    <label class="form-field">目标文件夹<select id="moveFolderSelect"></select></label>
+    <div class="dialog-footer"><button class="button button-quiet close-dialog" data-close="moveFolderDialog" type="button">取消</button><button id="moveFolderConfirm" class="button button-primary" type="button">确认移动</button></div>
   </dialog>
 
   <dialog id="confirmDialog" class="dialog confirm-dialog">

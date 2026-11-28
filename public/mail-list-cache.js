@@ -2,8 +2,8 @@
   const PREFIX = 'youhui-mail:list-cache:v1:';
   const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
   const DEFAULT_MAX_ENTRIES = 48;
-  const MAX_MESSAGES = 30;
-  const MAX_ENTRY_BYTES = 200_000;
+  const MAX_MESSAGES = 150;
+  const MAX_ENTRY_BYTES = 600_000;
 
   function defaultStorage() {
     try { return root.localStorage || null; } catch { return null; }

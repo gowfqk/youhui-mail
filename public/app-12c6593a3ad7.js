@@ -1,8 +1,38 @@
 const state = {
-  status: null, accounts: [], defaultAccountId: '', folders: [], folder: 'INBOX', accountId: 'all', cursor: null, cursorStack: [], query: '',
+  status: null, accounts: [], defaultAccountId: '', folders: [], folder: 'INBOX', accountId: 'all', cursor: null, cursorStack: [], cursorDate: 0, cursorDateStack: [], query: '', searchScope: 'all',
   messages: [], total: 0, selected: null, detail: null, olderFirst: false, threadView: false, listFilter: 'all', busy: false, searchTimer: null, mailListRequestId: 0,
+  selectMode: false, selectedKeys: new Set(), signatures: {},
   aiConfig: null, translationConfig: null, notificationConfig: null, oauthConfig: null, mcpConfig: null, aiMessages: [], aiContext: null, aiBusy: false
 };
+const AI_HISTORY_KEY = 'youhui_ai_chat_history_v1';
+const COMPOSE_DRAFT_KEY = 'youhui_compose_draft_v1';
+const TRANSLATE_LANG_KEY = 'youhui_translate_lang_v1';
+const TRANSLATION_LANG_LABELS = { zh: '简体中文', 'zh-TW': '繁體中文', en: 'English', ja: '日本語', ko: '한국어' };
+function getTranslationTargetLang() {
+  try {
+    const val = localStorage.getItem(TRANSLATE_LANG_KEY);
+    return TRANSLATION_LANG_LABELS[val] ? val : 'zh';
+  } catch { return 'zh'; }
+}
+function setTranslationTargetLang(lang) {
+  const next = TRANSLATION_LANG_LABELS[lang] ? lang : 'zh';
+  try { localStorage.setItem(TRANSLATE_LANG_KEY, next); } catch {}
+  const sel = $('#translationTargetLang'); if (sel) sel.value = next;
+  return next;
+}
+function loadPersistedAiMessages() {
+  try {
+    const raw = localStorage.getItem(AI_HISTORY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((m) => m && ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').slice(-40) : [];
+  } catch { return []; }
+}
+function persistAiMessages() {
+  try {
+    const clean = state.aiMessages.filter((m) => m && !m.error && ['user', 'assistant'].includes(m.role) && typeof m.content === 'string').slice(-40);
+    localStorage.setItem(AI_HISTORY_KEY, JSON.stringify(clean));
+  } catch {}
+}
 // ---- 语言 / i18n：zh 为默认，localStorage 记忆，切换后整页刷新 ----
 const I18N_LANG = (() => {
   try {
@@ -77,14 +107,42 @@ document.addEventListener('keydown', (event) => {
     case 'Escape': if (state.selected) { state.selected = null; state.detail = null; renderDetailPlaceholder(); renderMessages(); } break;
   }
 });
+function currentThemeMode() {
+  return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+}
+function syncThemeUi() {
+  const dark = currentThemeMode() === 'dark';
+  document.querySelectorAll('[data-theme-toggle]').forEach((button) => {
+    button.textContent = dark ? '☀️' : '🌙';
+    button.setAttribute('aria-pressed', String(dark));
+  });
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) metaTheme.setAttribute('content', dark ? '#0a1418' : '#e8f1ee');
+}
+function applyThemePreference() {
+  try {
+    const saved = localStorage.getItem('youhui_theme');
+    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const next = (saved === 'dark' || saved === 'light') ? saved : (prefersDark ? 'dark' : 'light');
+    document.documentElement.setAttribute('data-theme', next);
+  } catch {}
+  syncThemeUi();
+}
+if (window.matchMedia) {
+  const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
+  darkMedia.addEventListener?.('change', () => {
+    try {
+      if (!localStorage.getItem('youhui_theme')) applyThemePreference();
+    } catch {}
+  });
+}
 document.addEventListener('click', (event) => {
   if (event.target.closest('[data-lang-toggle]')) toggleLanguage();
   if (event.target.closest('[data-theme-toggle]')) {
-    const current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
-    const next = current === 'dark' ? 'light' : 'dark';
+    const next = currentThemeMode() === 'dark' ? 'light' : 'dark';
     document.documentElement.setAttribute('data-theme', next);
     try { localStorage.setItem('youhui_theme', next); } catch {}
-    document.querySelectorAll('[data-theme-toggle]').forEach((b) => { b.textContent = next === 'dark' ? '☀️' : '🌙'; });
+    syncThemeUi();
   }
 });
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -198,6 +256,9 @@ function showAuth() {
   clearMcpTokenReveal();
   state.mailListRequestId += 1;
   mailListCache.clear();
+  state.signatures = {};
+  state.selectMode = false; state.selectedKeys.clear();
+  try { localStorage.removeItem(AI_HISTORY_KEY); } catch {}
   stopNotificationPolling();
   stopMcpApprovalPolling();
   stopMailboxStatusPolling();
@@ -218,7 +279,8 @@ function showAuth() {
   $('#externalLoginOptions').classList.toggle('hidden', !visible);
 }
 async function boot() {
-  applyI18nDom(); syncLangToggle(); document.documentElement.lang = I18N_LANG === 'en' ? 'en' : 'zh-CN';
+  applyThemePreference();
+  applyI18nDom(); syncLangToggle(); updateListToolbarButtons(); document.documentElement.lang = I18N_LANG === 'en' ? 'en' : 'zh-CN';
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
   try {
     state.status = await api('/api/status');
@@ -251,10 +313,17 @@ async function startExternalLogin(provider, flow = 'login') {
 $$('[data-external-login]').forEach((button) => button.addEventListener('click', () => startExternalLogin(button.dataset.externalLogin, 'login')));
 async function showApp() {
   $('#authView').classList.add('hidden'); $('#appView').classList.remove('hidden');
+  state.aiMessages = loadPersistedAiMessages();
   startMcpApprovalPolling();
-  await loadAccounts(); await loadFolders(); await loadMessages(); await loadAIConfig(); await loadTranslationConfig(); await loadNotificationConfig(); await loadOAuthConfig();
+  await loadAccounts(); await loadSignatures(); await loadFolders(); await loadMessages(); await loadAIConfig(); await loadTranslationConfig(); await loadNotificationConfig(); await loadOAuthConfig();
   startNotificationPolling();
   startMailboxStatusPolling();
+}
+async function loadSignatures() {
+  try {
+    const data = await api('/api/preferences/signatures');
+    state.signatures = data?.signatures && typeof data.signatures === 'object' ? data.signatures : {};
+  } catch { state.signatures = {}; }
 }
 async function refreshMailboxStatuses() {
   if (mailboxStatusPollInFlight || $('#appView').classList.contains('hidden')) return;
@@ -322,13 +391,21 @@ function renderComposeAccounts(preferred = '') {
   else if (state.accountId !== 'all' && state.accounts.some((a) => a.id === state.accountId)) select.value = state.accountId;
 }
 function setFolder(folder) {
-  state.folder = folder; state.cursor = null; state.cursorStack.length = 0; state.selected = null; state.detail = null;
+  state.folder = folder; state.cursor = null; state.cursorStack.length = 0; state.cursorDate = 0; state.cursorDateStack.length = 0; state.selected = null; state.detail = null;
+  state.selectMode = false; state.selectedKeys.clear(); updateBatchBar();
   $$('.folder-nav .nav-item').forEach((button) => button.classList.toggle('active', button.dataset.folder === folder));
   renderTitles(); renderDetailPlaceholder(); loadMessages();
 }
 function renderTitles() {
   const title = L(folderTitles[state.folder] || state.folder);
   $('#currentFolderTitle').textContent = title; $('#listTitle').textContent = title;
+  const emptyBtn = $('#emptyFolderButton');
+  if (emptyBtn) {
+    const canEmpty = state.folder === 'Trash' || state.folder === 'Spam';
+    emptyBtn.classList.toggle('hidden', !canEmpty);
+    emptyBtn.title = state.folder === 'Spam' ? L('清空垃圾邮件') : L('清空已删除');
+    emptyBtn.setAttribute('aria-label', emptyBtn.title);
+  }
 }
 function renderEmpty() {
   const empty = $('#listEmpty');
@@ -354,7 +431,9 @@ function renderMessageListData(data, source) {
   }
   state.hasMore = data?.hasMore === true;
   $('#messageCount').textContent = state.total > 99 ? '99+' : String(state.total);
-  $('#inboxUnread').textContent = state.folder === 'INBOX' ? String(incoming.filter((message) => message.unread).length || '') : '';
+  if (state.folder === 'INBOX' && !state.query && !state.cursor && state.listFilter !== 'unread') {
+    $('#inboxUnread').textContent = String(incoming.filter((message) => message.unread).length || '');
+  }
   if (state.olderFirst) state.messages.reverse();
   if (state.threadView) {
     const threads = {};
@@ -364,7 +443,7 @@ function renderMessageListData(data, source) {
       else { threads[key].threadCount++; threads[key].threadIds.push(m); if (new Date(m.date) > new Date(threads[key].date)) { threads[key].date = m.date; threads[key].subject = m.subject; } }
     }
     state.messages = Object.values(threads).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
-    if (!state.olderFirst) state.messages.reverse();
+    if (state.olderFirst) state.messages.reverse();
   }
   if (!state.messages.length) renderEmpty();
   else { $('#listEmpty').classList.add('hidden'); renderMessages(); }
@@ -376,7 +455,7 @@ function renderMessageListData(data, source) {
 }
 function currentListScope() {
   // page 字段承载游标键（按账户的 UID 映射），让缓存按"第一页/各游标页"区分
-  return { accountId: state.accountId, folder: state.folder, page: state.cursor ? `u${JSON.stringify(state.cursor)}` : 1, query: state.query };
+  return { accountId: state.accountId, folder: state.folder, page: state.cursor ? `u${JSON.stringify(state.cursor)}:${state.cursorDate || 0}` : 1, query: state.query, searchScope: state.searchScope || 'all' };
 }
 async function loadMessages() {
   if ($('#appView').classList.contains('hidden')) return;
@@ -385,10 +464,12 @@ async function loadMessages() {
   const list = $('#messageList');
   let hasCachedList = false;
   $('#listEmpty').classList.add('hidden'); $('#syncBanner').classList.add('hidden');
-  // 翻页用按账户的 beforeUid 游标，避免新邮件导致跨页重复；是否有下一页由响应的 hasMore 决定
+  // 翻页用按账户的 beforeUid 游标，避免新邮件导致跨页重复；Starred 补充 beforeDate 游标
   const params = new URLSearchParams({ folder:scope.folder, accountId:scope.accountId, limit:'30' });
-  if (state.query) params.set('q', state.query);
+  if (state.query) { params.set('q', state.query); if (state.searchScope && state.searchScope !== 'all') params.set('searchScope', state.searchScope); }
+  if (state.listFilter === 'unread') params.set('unreadOnly', '1');
   if (state.cursor) params.set('beforeUid', JSON.stringify(state.cursor));
+  if (scope.folder === 'Starred' && state.cursorDate) params.set('beforeDate', String(state.cursorDate));
   try {
     const refresh = mailListCache.load(scope, () => api(`/api/mail?${params}`), (data, source) => {
       if (requestId !== state.mailListRequestId) return;
@@ -412,12 +493,36 @@ async function loadMessages() {
     $('#listEmpty').classList.remove('hidden'); $('#emptyTitle').textContent = L('邮件暂时无法读取'); $('#emptyCopy').textContent = error.message; $('#emptyAddButton').classList.toggle('hidden', state.accounts.length > 0);
   }
 }
+function updateBatchBar() {
+  const bar = $('#batchBar');
+  const btn = $('#selectModeButton');
+  if (btn) {
+    btn.classList.toggle('active', state.selectMode);
+    btn.setAttribute('aria-pressed', String(state.selectMode));
+  }
+  if (!bar) return;
+  bar.classList.toggle('hidden', !state.selectMode);
+  const count = state.selectedKeys.size;
+  const label = $('#batchCount');
+  if (label) label.textContent = I18N_LANG === 'en' ? `${count} selected` : `已选 ${count} 封`;
+}
+function toggleMessageSelection(message) {
+  const key = messageActionKey(message);
+  if (state.selectedKeys.has(key)) state.selectedKeys.delete(key);
+  else state.selectedKeys.add(key);
+  updateBatchBar();
+  renderMessages();
+}
+function selectedBatchMessages() {
+  return state.messages.filter((m) => state.selectedKeys.has(messageActionKey(m)));
+}
 function renderMessages() {
   const list = $('#messageList');
   closeMessageContextMenu();
   const scrollTop = list.scrollTop;
   const entries = visibleMessageEntries();
   updateListFilterTabs();
+  updateBatchBar();
   list.innerHTML = entries.length ? entries.map(({ message: m, index }) => {
     const sender = m.from?.[0]?.name || m.from?.[0]?.address || L('未知发件人');
     const fromEmail = m.from?.[0]?.address || '';
@@ -426,9 +531,11 @@ function renderMessages() {
     const code = m.verificationCode || listFilters.extractVerificationCode(m.subject || '');
     const attachmentCount = Math.max(0, Math.min(100, Math.floor(Number(m.attachmentCount) || 0)));
     const selected = state.selected && state.selected.uid === m.uid && state.selected.accountId === m.accountId;
+    const batchChecked = state.selectedKeys.has(messageActionKey(m));
     const threadBadge = m.threadCount > 1 ? `<span class="thread-badge">${m.threadCount}</span>` : '';
-    return `<article class="message-row ${m.unread?'unread':''} ${selected?'selected':''}" data-idx="${index}" tabindex="0" role="button" aria-haspopup="menu" aria-expanded="false" aria-label="${L('打开邮件：')}${escapeHtml(m.subject)}">
-      <span class="sender-avatar ${colorClass(fromEmail || sender)}">${escapeHtml(initials(sender))}</span>
+    const checkBox = state.selectMode ? `<input type="checkbox" class="row-select-check" ${batchChecked ? 'checked' : ''} aria-label="${L('选择邮件：')}${escapeHtml(m.subject)}" tabindex="-1">` : '';
+    return `<article class="message-row ${m.unread?'unread':''} ${selected?'selected':''} ${batchChecked?'batch-selected':''}" data-idx="${index}" tabindex="0" role="button" aria-haspopup="menu" aria-expanded="false" aria-label="${L('打开邮件：')}${escapeHtml(m.subject)}">
+      ${checkBox}<span class="sender-avatar ${colorClass(fromEmail || sender)}">${escapeHtml(initials(sender))}</span>
       <div class="message-content"><div class="message-line"><span class="message-sender">${escapeHtml(sender)}${threadBadge}</span><time class="message-time">${escapeHtml(dateShort(m.date))}</time></div>
       <div class="message-subject">${escapeHtml(m.subject || L('(无主题)'))}</div><div class="message-preview">${escapeHtml(preview || L('点击查看邮件内容'))}</div>
       <div class="message-foot"><span class="message-badges"><span class="mail-chip">${escapeHtml(account?.label || account?.email || m.accountEmail || '')}</span>${code?`<span class="otp-chip">OTP ${escapeHtml(code)}</span>`:''}${attachmentCount?`<span class="attachment-chip" aria-label="${L('含附件')}">⌑ ${attachmentCount}</span>`:''}</span>${m.flagged?'<span class="star-mark">★</span>':''}</div></div></article>`;
@@ -573,21 +680,23 @@ function updateDetailMessageActions(message) {
 }
 async function performMessageAction(action, message) {
   const supported = ['read', 'unread', 'star', 'unstar', 'archive', 'delete'];
-  if (!message || !supported.includes(action)) return;
+  if (!message || (!supported.includes(action) && action !== 'spam')) return;
   const key = messageActionKey(message);
   if (pendingMessageActions.has(key)) return;
   pendingMessageActions.add(key);
   try {
-    if (action === 'delete' || action === 'archive') {
+    if (action === 'delete' || action === 'archive' || action === 'spam') {
+      const folderNow = message.folder || state.folder;
       const isTrash = action === 'delete';
-      const title = isTrash ? '移到垃圾箱？' : '归档这封邮件？';
-      const copy = isTrash ? '邮件会移到此邮箱的“已删除”文件夹；通常可在清空垃圾箱前恢复。' : '邮件会移动到此邮箱的归档文件夹。';
-      if (!await askConfirm(title, copy, isTrash ? '移到垃圾箱' : '归档', isTrash)) return;
+      const isPermanent = isTrash && folderNow === 'Trash';
+      const title = isPermanent ? '彻底删除这封邮件？' : (isTrash ? '移到垃圾箱？' : (action === 'spam' ? '标记为垃圾邮件？' : '归档这封邮件？'));
+      const copy = isPermanent ? '此邮件已在“已删除”文件夹中，删除后无法恢复。' : (isTrash ? '邮件会移到此邮箱的“已删除”文件夹；通常可在清空垃圾箱前恢复。' : (action === 'spam' ? '邮件会移动到此邮箱的“垃圾邮件”文件夹。' : '邮件会移动到此邮箱的归档文件夹。'));
+      if (!await askConfirm(title, copy, isPermanent ? '彻底删除' : (isTrash ? '移到垃圾箱' : (action === 'spam' ? '移到垃圾' : '归档')), isTrash || action === 'spam')) return;
     }
     await api(`/api/message/${encodeURIComponent(message.accountId)}/${message.uid}/action`, {
       method: 'POST', body: JSON.stringify({ folder: message.folder || state.folder, action })
     });
-    if (action === 'archive' || action === 'delete') {
+    if (action === 'archive' || action === 'delete' || action === 'spam') {
       const countBefore = state.messages.length;
       state.messages = state.messages.filter((item) => !sameMessage(item, message));
       state.total = Math.max(0, state.total - (countBefore - state.messages.length));
@@ -603,7 +712,7 @@ async function performMessageAction(action, message) {
     }
     writeCurrentMessageListCache();
     renderMessages();
-    toast(({ read:'已标为已读', unread:'已标为未读', star:'已加星标', unstar:'已取消星标', archive:'邮件已归档', delete:'邮件已移到垃圾箱' })[action] || '已完成');
+    toast(({ read:'已标为已读', unread:'已标为未读', star:'已加星标', unstar:'已取消星标', archive:'邮件已归档', spam:'已移到垃圾邮件', delete:'邮件已移到垃圾箱' })[action] || '已完成');
     await loadMessages();
   } catch (error) { toast(error.message, true); }
   finally { pendingMessageActions.delete(key); }
@@ -627,45 +736,62 @@ function detailBodyPlainText(detail) {
   template.content.querySelectorAll('script,style,noscript,template').forEach((node) => node.remove());
   return template.content.textContent || '';
 }
-async function openMessage(index) {
-  const message = state.messages[index]; if (!message) return;
-  state.selected = message; state.detail = null; updateAIControls(); renderMessages();
+async function openMessage(index, threadMember = null) {
+  if (state.selectMode && !threadMember) {
+    const picked = state.messages[index];
+    if (picked) { toggleMessageSelection(picked); return; }
+  }
+  const rowMessage = state.messages[index]; if (!rowMessage) return;
+  const targetMessage = threadMember || rowMessage;
+  state.selected = rowMessage; state.detail = null; updateAIControls(); renderMessages();
   const pane = $('#detailPane'); pane.classList.remove('empty-detail'); pane.classList.add('mobile-open');
   $('#appView').classList.add('mobile-reading');
   pane.scrollTop = 0;
   pane.innerHTML = `<div class="loading"><span class="spinner"></span>${L('正在读取邮件正文…')}</div>`;
   try {
     // attachments=meta：只取附件元数据；附件与超预算的内嵌图按需从附件端点获取
-    const params = new URLSearchParams({ folder:message.folder || state.folder, attachments:'meta' });
-    const detail = await api(`/api/message/${encodeURIComponent(message.accountId)}/${message.uid}?${params}`);
+    const params = new URLSearchParams({ folder:targetMessage.folder || state.folder, attachments:'meta' });
+    const detail = await api(`/api/message/${encodeURIComponent(targetMessage.accountId)}/${targetMessage.uid}?${params}`);
     const bodyText = detailBodyPlainText(detail);
     const previewText = bodyText.replace(/\s+/g, ' ').trim();
-    if (previewText) message.snippet = previewText.slice(0, 180);
-    message.verificationCode = message.verificationCode || listFilters.extractVerificationCode(`${detail.subject || ''}\n${bodyText}`);
-    state.detail = detail; message.unread = false; renderMessages(); renderDetail(detail, message); updateAIControls();
+    if (previewText) targetMessage.snippet = previewText.slice(0, 180);
+    targetMessage.verificationCode = targetMessage.verificationCode || listFilters.extractVerificationCode(`${detail.subject || ''}\n${bodyText}`);
+    state.detail = detail; targetMessage.unread = false;
+    if (Array.isArray(rowMessage.threadIds)) rowMessage.unread = rowMessage.threadIds.some((m) => m.unread);
+    renderMessages(); renderDetail(detail, targetMessage, rowMessage); updateAIControls();
   } catch (error) { pane.innerHTML = `<div class="detail-placeholder"><div class="placeholder-icon">!</div><h2>${L('邮件读取失败')}</h2><p>${escapeHtml(error.message)}</p><button class="button button-quiet detail-back">${L('返回')}</button></div>`; $('.detail-back', pane)?.addEventListener('click', closeDetailMobile); }
 }
-function renderDetail(detail, message) {
+function renderDetail(detail, message, threadParent = null) {
   const account = state.accounts.find((a) => a.id === detail.accountId);
   const sender = detail.from?.[0]?.name || detail.from?.[0]?.address || L('未知发件人');
   const to = addressText(detail.to) || detail.email;
   const verificationCode = message.verificationCode || listFilters.extractVerificationCode(`${detail.subject || ''}\n${detailBodyPlainText(detail)}`);
   if (verificationCode) message.verificationCode = verificationCode;
+  const threadItems = Array.isArray(threadParent?.threadIds) && threadParent.threadIds.length > 1 ? threadParent.threadIds : null;
+  const threadBarHtml = threadItems ? `<nav class="thread-switcher" aria-label="${L('会话视图')}"><span class="thread-switcher-label">${L('同主题邮件（')}${threadItems.length}${L('封）')}</span>${threadItems.map((item, idx) => {
+    const active = String(item.uid) === String(message.uid) && String(item.accountId) === String(message.accountId);
+    const itemSender = item.from?.[0]?.name || item.from?.[0]?.address || L('未知发件人');
+    return `<button type="button" class="thread-switcher-item ${active ? 'active' : ''}" data-thread-idx="${idx}"><span class="thread-switcher-sender">${escapeHtml(itemSender)}</span><time class="thread-switcher-time">${escapeHtml(dateShort(item.date))}</time></button>`;
+  }).join('')}</nav>` : '';
+  const isDraftFolder = (message.folder || state.folder) === 'Drafts';
   const pane = $('#detailPane'); pane.classList.remove('empty-detail');
   pane.innerHTML = `<div id="detailScrollArea" class="detail-scroll-area"><article class="detail-view">
     <div class="detail-toolbar"><button class="icon-button detail-back" data-action="back" aria-label="${L('返回邮件列表')}" title="${L('返回')}">←</button><div class="detail-actions">
-      <button class="icon-button" data-action="archive" title="${L('归档')}" aria-label="${L('归档')}">▣</button><button class="icon-button" data-action="delete" title="${L('移到已删除')}" aria-label="${L('移到已删除')}">⌫</button>
-      <button class="icon-button" data-action="${message.unread?'read':'unread'}" title="${message.unread?L('标为已读'):L('标为未读')}" aria-label="${message.unread?L('标为已读'):L('标为未读')}">◉</button><button class="icon-button" data-action="${message.flagged?'unstar':'star'}" title="${message.flagged?L('取消星标'):L('加星标')}" aria-label="${message.flagged?L('取消星标'):L('加星标')}">${message.flagged?'★':'☆'}</button><button class="icon-button" data-action="translate" title="${L('使用已配置的专用翻译 API 翻译为简体中文')}" aria-label="${L('翻译为简体中文')}">译</button><button class="icon-button" data-action="eml" title="${L('导出为 .eml 文件')}" aria-label="${L('导出为 .eml 文件')}">⬇</button><button class="ai-summary-button" data-action="ai-summary" type="button" title="${L('AI 总结')}" aria-label="${L('AI 总结')}">✦ ${L('AI 总结')}</button>
+      ${isDraftFolder ? `<button class="ai-summary-button" data-action="edit-draft" type="button" title="${L('继续编辑草稿')}">✎ ${L('继续编辑')}</button>` : ''}
+      <button class="icon-button" data-action="reply" title="${L('回复')}" aria-label="${L('回复')}">↩</button><button class="icon-button" data-action="reply-all" title="${L('回复全部')}" aria-label="${L('回复全部')}">⇇</button><button class="icon-button" data-action="forward" title="${L('转发')}" aria-label="${L('转发')}">↪</button>
+      <button class="icon-button" data-action="archive" title="${L('归档')}" aria-label="${L('归档')}">▣</button><button class="icon-button" data-action="spam" title="${L('垃圾邮件')}" aria-label="${L('垃圾邮件')}">!</button><button class="icon-button" data-action="move" title="${L('移动到文件夹')}" aria-label="${L('移动到文件夹')}">▤</button><button class="icon-button" data-action="delete" title="${L('移到已删除')}" aria-label="${L('移到已删除')}">⌫</button>
+      <button class="icon-button" data-action="${message.unread?'read':'unread'}" title="${message.unread?L('标为已读'):L('标为未读')}" aria-label="${message.unread?L('标为已读'):L('标为未读')}">◉</button><button class="icon-button" data-action="${message.flagged?'unstar':'star'}" title="${message.flagged?L('取消星标'):L('加星标')}" aria-label="${message.flagged?L('取消星标'):L('加星标')}">${message.flagged?'★':'☆'}</button><button class="icon-button" data-action="translate" title="${L('使用已配置的专用翻译 API 翻译邮件')}" aria-label="${L('翻译邮件')}">译</button><button class="icon-button" data-action="eml" title="${L('导出为 .eml 文件')}" aria-label="${L('导出为 .eml 文件')}">⬇</button><button class="ai-summary-button" data-action="ai-summary" type="button" title="${L('AI 总结')}" aria-label="${L('AI 总结')}">✦ ${L('AI 总结')}</button>
     </div><button class="icon-button" data-action="refresh" title="${L('刷新邮件')}">⟳</button></div>
+    ${threadBarHtml}
     <h1 class="detail-subject">${escapeHtml(detail.subject || L('(无主题)'))}</h1>
     <div class="sender-meta"><span class="sender-avatar ${colorClass(detail.from?.[0]?.address || sender)}">${escapeHtml(initials(sender))}</span><div class="sender-info"><div class="sender-info-main"><strong>${escapeHtml(sender)}</strong><span>&lt;${escapeHtml(detail.from?.[0]?.address || '')}&gt;</span></div><div class="sender-detail-line">${L('发给 ')}${escapeHtml(to)}${detail.cc?.length ? ` · ${L('抄送 ')}${escapeHtml(addressText(detail.cc))}` : ''}</div></div><time class="detail-date">${escapeHtml(dateLong(detail.date))}</time></div>
     ${verificationCode ? `<section class="verification-code-card" aria-label="${L('检测到一次性验证码')}" aria-live="polite"><div class="verification-code-copy"><span>${L('检测到一次性验证码')}</span><strong>${escapeHtml(verificationCode)}</strong></div><button type="button" class="copy-verification-code" data-copy-verification-code="${escapeHtml(verificationCode)}">${L('复制验证码')}</button></section>` : ''}
     <div class="detail-divider"></div>
     <div class="mail-body" id="mailBody"></div>
-    <section id="mailTranslation" class="mail-translation hidden" aria-live="polite" aria-label="${L('简体中文译文')}"></section>
+    <section id="mailTranslation" class="mail-translation hidden" aria-live="polite" aria-label="${L('邮件译文')}"></section>
     ${detail.attachments?.length ? `<div class="attachment-list">${detail.attachments.map((a,i)=>`<a class="attachment-link" download="${escapeHtml(a.filename)}" href="/api/message/${encodeURIComponent(detail.accountId)}/${encodeURIComponent(message.uid)}/attachment/${i}?folder=${encodeURIComponent(message.folder || state.folder)}"><span class="attachment-icon">⌑</span><span>${escapeHtml(a.filename)}<br><small>${escapeHtml(formatSize(a.size))}</small></span></a>`).join('')}</div>`:''}
     <div class="detail-account-tag"><span class="status-dot"></span>${escapeHtml(account?.label || account?.email || detail.email)} · ${L('原始邮箱')}</div>
-  </article></div><div class="detail-actions-bottom"><form id="quickReplyForm" class="quick-reply-form" aria-label="${L('快速回复')}"><input id="quickReplyText" type="text" maxlength="12000" required autocomplete="off" aria-label="${L('快速回复')} ${escapeHtml(sender)}" placeholder="${L('快速回复 ')}${escapeHtml(sender)}…"><button id="quickReplySend" class="button button-primary" type="submit">➤ ${L('发送')}</button></form><button class="quick-reply-full" type="button" data-action="reply">↶ ${L('在完整撰写器中回复')}</button></div>`;
+  </article></div><div class="detail-actions-bottom"><form id="quickReplyForm" class="quick-reply-form" aria-label="${L('快速回复')}"><input id="quickReplyText" type="text" maxlength="12000" required autocomplete="off" aria-label="${L('快速回复')} ${escapeHtml(sender)}" placeholder="${L('快速回复 ')}${escapeHtml(sender)}…"><button id="quickReplySend" class="button button-primary" type="submit">➤ ${L('发送')}</button></form><div class="detail-compose-links"><button class="quick-reply-full" type="button" data-action="reply">↶ ${L('完整回复')}</button><button class="quick-reply-full" type="button" data-action="reply-all">⇇ ${L('回复全部')}</button><button class="quick-reply-full" type="button" data-action="forward">↪ ${L('转发')}</button></div></div>`;
   $('#detailScrollArea', pane).scrollTop = 0;
   const body = $('#mailBody', pane);
   if (detail.html) {
@@ -715,6 +841,13 @@ function renderDetail(detail, message) {
     body.append(frame);
   } else { const pre = document.createElement('div'); pre.className='mail-body-text'; pre.textContent = detail.text || L('(此邮件没有可显示的正文。)'); body.append(pre); }
   $$('[data-action]', pane).forEach((button) => button.addEventListener('click', () => handleDetailAction(button.dataset.action, message, detail)));
+  if (threadItems) {
+    const rowIdx = state.messages.indexOf(threadParent);
+    $$('[data-thread-idx]', pane).forEach((button) => button.addEventListener('click', () => {
+      const target = threadItems[Number(button.dataset.threadIdx)];
+      if (target && rowIdx >= 0) void openMessage(rowIdx, target);
+    }));
+  }
   $('#quickReplyForm', pane).addEventListener('submit', (event) => { void sendQuickReply(event, detail); });
   $$('[data-copy-verification-code]', pane).forEach((button) => button.addEventListener('click', () => { void copyVerificationCode(button.dataset.copyVerificationCode); }));
 }
@@ -764,6 +897,33 @@ function closeDetailMobile() {
   $('#detailPane').classList.remove('mobile-open');
   $('#appView').classList.remove('mobile-reading');
 }
+async function fetchAttachmentsForCompose(detail, message) {
+  const list = Array.isArray(detail?.attachments) ? detail.attachments : [];
+  const folder = message?.folder || state.folder;
+  const loaded = [];
+  let totalBytes = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const att = list[i];
+    if (att.inline) continue;
+    if (loaded.length >= 10) break;
+    if ((Number(att.size) || 0) > 15 * 1024 * 1024) continue;
+    if (totalBytes + (Number(att.size) || 0) > 18 * 1024 * 1024) continue;
+    try {
+      const resp = await fetch(`/api/message/${encodeURIComponent(detail.accountId)}/${encodeURIComponent(message.uid)}/attachment/${i}?folder=${encodeURIComponent(folder)}`, { credentials: 'same-origin' });
+      if (!resp.ok) continue;
+      const blob = await resp.blob();
+      const b64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',').at(-1));
+        reader.onerror = () => reject(new Error('attachment read failed'));
+        reader.readAsDataURL(blob);
+      });
+      totalBytes += blob.size;
+      loaded.push({ filename: att.filename || `attachment-${i + 1}`, contentType: att.contentType || blob.type || 'application/octet-stream', size: blob.size, content: b64 });
+    } catch {}
+  }
+  return loaded;
+}
 async function handleDetailAction(action, message, detail) {
   if (action === 'back') return closeDetailMobile();
   if (action === 'refresh') return openMessage(state.messages.findIndex((m) => m.uid === message.uid && m.accountId === message.accountId));
@@ -771,11 +931,51 @@ async function handleDetailAction(action, message, detail) {
   if (action === 'translate') return translateEmail(detail);
   if (action === 'eml') {
     const folder = message.folder || state.folder;
-    window.open(`/api/message/${encodeURIComponent(detail.accountId)}/${encodeURIComponent(message.uid)}/eml?folder=${encodeURIComponent(folder)}`, '_blank');
+    const link = document.createElement('a');
+    link.href = `/api/message/${encodeURIComponent(detail.accountId)}/${encodeURIComponent(message.uid)}/eml?folder=${encodeURIComponent(folder)}`;
+    link.download = '';
+    document.body.append(link);
+    link.click();
+    link.remove();
     return;
   }
-  if (action === 'reply') return openCompose({ accountId:detail.accountId, to:detail.from?.[0]?.address || '', subject:/^re:/i.test(detail.subject)?detail.subject:`Re: ${detail.subject}`, inReplyTo:detail.messageId || detail.inReplyTo, references:[detail.references,detail.messageId].filter(Boolean).join(' '), quoted:`\n\n—— 原邮件 ——\n${detail.text || '[HTML 邮件内容]'}\n` });
-  if (['read', 'unread', 'star', 'unstar', 'archive', 'delete'].includes(action)) return performMessageAction(action, message);
+  if (action === 'move') return openMoveFolderDialog([message]);
+  if (action === 'reply' || action === 'reply-all') {
+    const account = state.accounts.find((a) => a.id === detail.accountId);
+    const selfEmail = String(account?.email || detail.email || '').toLowerCase();
+    const replyTo = detail.from?.[0]?.address || '';
+    let cc = '';
+    if (action === 'reply-all') {
+      const seen = new Set([selfEmail, replyTo.toLowerCase()].filter(Boolean));
+      const extras = [...(detail.to || []), ...(detail.cc || [])]
+        .map((x) => x?.address).filter(Boolean)
+        .filter((addr) => { const low = addr.toLowerCase(); if (seen.has(low)) return false; seen.add(low); return true; });
+      cc = extras.join(', ');
+    }
+    const plainQuoted = detailBodyPlainText(detail) || '[HTML 邮件内容]';
+    return openCompose({ accountId: detail.accountId, to: replyTo, cc, subject: /^re:/i.test(detail.subject || '') ? detail.subject : `Re: ${detail.subject || ''}`, inReplyTo: detail.messageId || detail.inReplyTo, references: [detail.references, detail.messageId].filter(Boolean).join(' '), quoted: `\n\n—— 原邮件 ——\n${plainQuoted}\n` });
+  }
+  if (action === 'forward') {
+    const files = await fetchAttachmentsForCompose(detail, message);
+    const plainBody = detailBodyPlainText(detail) || '[HTML 邮件内容]';
+    const fwdSubject = /^(fwd?|转发):/i.test(detail.subject || '') ? detail.subject : `Fwd: ${detail.subject || ''}`;
+    const headerNote = `\n\n—— 转发邮件 ——\n${L('发件人：')}${addressText(detail.from)}\n${L('时间：')}${dateLong(detail.date)}\n${L('主题：')}${detail.subject || ''}\n\n${plainBody}\n`;
+    return openCompose({ accountId: detail.accountId, subject: fwdSubject, quoted: headerNote, attachments: files, isForward: true });
+  }
+  if (action === 'edit-draft') {
+    const files = await fetchAttachmentsForCompose(detail, message);
+    return openCompose({
+      accountId: detail.accountId,
+      to: addressText(detail.to),
+      cc: addressText(detail.cc),
+      subject: detail.subject || '',
+      quoted: detail.text || detailBodyPlainText(detail),
+      attachments: files,
+      editDraft: true,
+      replaceUid: message.uid
+    });
+  }
+  if (['read', 'unread', 'star', 'unstar', 'archive', 'delete', 'spam'].includes(action)) return performMessageAction(action, message);
 }
 function normalizeTranslationSpacing(value) {
   return String(value || '').replace(/\r\n?/g, '\n').replace(/\u00a0/g, ' ')
@@ -802,20 +1002,32 @@ async function translateEmail(detail) {
   const button = $('#detailPane [data-action="translate"]');
   const panel = $('#mailTranslation');
   if (!button || !panel || button.disabled) return;
+  const targetLang = getTranslationTargetLang();
   const sourceLimit = 12_000;
   const truncated = source.length > sourceLimit;
   let text = source.slice(0, sourceLimit);
   if (/[\uD800-\uDBFF]$/.test(text)) text = text.slice(0, -1);
   const showResult = (text, isError = false) => {
     panel.classList.remove('hidden'); panel.classList.toggle('error', isError); panel.replaceChildren();
-    const heading = document.createElement('strong'); heading.className = 'mail-translation-heading'; heading.textContent = L('简体中文译文');
+    const headRow = document.createElement('div'); headRow.className = 'mail-translation-head';
+    const heading = document.createElement('strong'); heading.className = 'mail-translation-heading';
+    heading.textContent = I18N_LANG === 'en' ? `Translation (${TRANSLATION_LANG_LABELS[targetLang] || targetLang})` : `${TRANSLATION_LANG_LABELS[targetLang] || '译文'}`;
+    const langSelect = document.createElement('select'); langSelect.className = 'mail-translation-lang';
+    langSelect.setAttribute('aria-label', L('目标语言'));
+    for (const [code, label] of Object.entries(TRANSLATION_LANG_LABELS)) {
+      const opt = new Option(label, code);
+      opt.selected = code === targetLang;
+      langSelect.add(opt);
+    }
+    langSelect.addEventListener('change', () => { setTranslationTargetLang(langSelect.value); void translateEmail(detail); });
+    headRow.append(heading, langSelect);
     const body = document.createElement('div'); body.className = 'mail-translation-content'; body.textContent = text;
-    panel.append(heading, body); return body;
+    panel.append(headRow, body); return body;
   };
   button.disabled = true; button.setAttribute('aria-busy', 'true');
   showResult(L('正在翻译…'));
   try {
-    const result = await api('/api/translation/translate', { method:'POST', body:JSON.stringify({ text }) });
+    const result = await api('/api/translation/translate', { method:'POST', body:JSON.stringify({ text, targetLang }) });
     const translation = normalizeTranslationSpacing(result.translation);
     if (!translation) throw new Error(L('翻译服务没有返回译文。'));
     const body = showResult(translation);
@@ -826,24 +1038,102 @@ async function translateEmail(detail) {
   } catch (error) { showResult(error.message || '翻译失败，请稍后重试。', true); }
   finally { button.disabled = false; button.removeAttribute('aria-busy'); }
 }
+let composeDraftMinimized = false;
+let composeReplaceDraftUid = null;
+let composeLocalSaveTimer = null;
+function setComposeMinimized(minimized) {
+  composeDraftMinimized = minimized;
+  $('#composeMinimizedBar')?.classList.toggle('hidden', !minimized);
+}
+function readLocalComposeDraft() {
+  try {
+    const raw = localStorage.getItem(COMPOSE_DRAFT_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!parsed.to && !parsed.cc && !parsed.bcc && !parsed.subject && !parsed.body) return null;
+    return parsed;
+  } catch { return null; }
+}
+function saveLocalComposeDraft() {
+  if (!$('#composeDialog')?.open) return;
+  try {
+    const draft = {
+      accountId: $('#composeFrom')?.value || '',
+      to: $('#composeTo')?.value || '',
+      cc: $('#composeCc')?.value || '',
+      bcc: $('#composeBcc')?.value || '',
+      subject: $('#composeSubject')?.value || '',
+      body: $('#composeBody')?.value || '',
+      updatedAt: Date.now()
+    };
+    if (!draft.to && !draft.cc && !draft.bcc && !draft.subject && !draft.body) localStorage.removeItem(COMPOSE_DRAFT_KEY);
+    else localStorage.setItem(COMPOSE_DRAFT_KEY, JSON.stringify(draft));
+  } catch {}
+}
+function clearLocalComposeDraft() {
+  clearTimeout(composeLocalSaveTimer);
+  try { localStorage.removeItem(COMPOSE_DRAFT_KEY); } catch {}
+}
+function signatureBlockForAccount(accountId) {
+  const sig = String(state.signatures?.[accountId] || '').trim();
+  return sig ? `\n\n--\n${sig}` : '';
+}
 function openCompose(options = {}) {
   if (!state.accounts.length) { toast('请先连接一个邮箱账户。', true); return openAccountDialog(); }
-  $('#composeForm').reset(); $('#composeError').classList.add('hidden'); $('#composeTitle').textContent = options.to ? L('回复邮件') : L('新邮件');
-  composeReplyMeta = options.to ? { accountId: options.accountId || '', inReplyTo: options.inReplyTo || '', references: options.references || '' } : null;
-  composeIsReply = Boolean(options.to);
-  composeFiles = []; renderComposeFiles();
+  const hasExplicitOptions = Boolean(options && (options.to || options.cc || options.subject || options.quoted || options.accountId || options.editDraft || options.isForward));
+  if (!hasExplicitOptions && composeDraftMinimized) {
+    setComposeMinimized(false);
+    $('#composeDialog').showModal();
+    $('#composeBody').focus();
+    return;
+  }
+  setComposeMinimized(false);
+  $('#composeForm').reset(); $('#composeError').classList.add('hidden');
+  $('#composeTitle').textContent = options.editDraft ? L('编辑草稿') : (options.isForward ? L('转发邮件') : (options.to ? L('回复邮件') : L('新邮件')));
+  if ($('#scheduleTime')) $('#scheduleTime').disabled = true;
+  composeReplyMeta = options.to && !options.editDraft ? { accountId: options.accountId || '', inReplyTo: options.inReplyTo || '', references: options.references || '' } : null;
+  composeIsReply = Boolean(options.to && !options.editDraft);
+  composeReplaceDraftUid = options.editDraft && options.replaceUid ? options.replaceUid : null;
+  composeFiles = Array.isArray(options.attachments) ? [...options.attachments] : []; renderComposeFiles();
   renderComposeAccounts(options.accountId || '');
-  $('#composeTo').value = options.to || ''; $('#composeSubject').value = options.subject || '';
-  $('#composeBody').value = options.quoted || ''; $('#composeCc').value = '';
+  if (!hasExplicitOptions) {
+    const saved = readLocalComposeDraft();
+    if (saved) {
+      if (saved.accountId && state.accounts.some((a) => a.id === saved.accountId)) $('#composeFrom').value = saved.accountId;
+      $('#composeTo').value = saved.to || '';
+      $('#composeCc').value = saved.cc || '';
+      $('#composeBcc').value = saved.bcc || '';
+      $('#composeSubject').value = saved.subject || '';
+      $('#composeBody').value = saved.body || '';
+      toast(L('已恢复未发送草稿。'));
+    } else {
+      const sig = signatureBlockForAccount($('#composeFrom').value);
+      $('#composeBody').value = sig;
+    }
+  } else {
+    $('#composeTo').value = options.to || '';
+    $('#composeCc').value = options.cc || '';
+    $('#composeBcc').value = options.bcc || '';
+    $('#composeSubject').value = options.subject || '';
+    const sig = options.editDraft ? '' : signatureBlockForAccount($('#composeFrom').value);
+    $('#composeBody').value = sig ? `${sig}${options.quoted || ''}` : (options.quoted || '');
+  }
   $('#composeDialog').showModal();
-  if (options.to) $('#composeBody').focus(); else $('#composeTo').focus();
+  if (options.to || !$('#composeTo').value) {
+    if ($('#composeTo').value) $('#composeBody').focus();
+    else $('#composeTo').focus();
+  } else $('#composeBody').focus();
 }
 $('#composeButton').addEventListener('click', () => openCompose());
+$('#composeMinimizedBar')?.addEventListener('click', () => openCompose());
+['#composeFrom', '#composeTo', '#composeCc', '#composeBcc', '#composeSubject', '#composeBody'].forEach((sel) => {
+  $(sel)?.addEventListener('input', () => { clearTimeout(composeLocalSaveTimer); composeLocalSaveTimer = setTimeout(saveLocalComposeDraft, 300); });
+});
 $('#composeForm').addEventListener('submit', async (event) => {
   event.preventDefault(); $('#composeError').classList.add('hidden');
   const button = $('#sendButton'); button.disabled = true; button.innerHTML = `<span class="spinner"></span>${L('正在发送…')}`;
   const detail = state.detail;
-  const payload = { accountId:$('#composeFrom').value, to:$('#composeTo').value, cc:$('#composeCc').value, subject:$('#composeSubject').value, text:$('#composeBody').value, attachments:composeFiles };
+  const payload = { accountId:$('#composeFrom').value, to:$('#composeTo').value, cc:$('#composeCc').value, bcc:$('#composeBcc')?.value || '', subject:$('#composeSubject').value, text:$('#composeBody').value, attachments:composeFiles };
   if (composeIsReply && composeReplyMeta) { payload.inReplyTo = composeReplyMeta.inReplyTo; payload.references = composeReplyMeta.references; }
   else if (detail && composeIsReply) { payload.inReplyTo = detail.messageId || detail.inReplyTo; payload.references = [detail.references, detail.messageId].filter(Boolean).join(' '); }
   try {
@@ -851,17 +1141,45 @@ $('#composeForm').addEventListener('submit', async (event) => {
       const scheduledAt = new Date($('#scheduleTime').value).getTime();
       if (!scheduledAt || scheduledAt <= Date.now()) { $('#composeError').textContent = L('定时发送时间无效，请选择未来时间。'); $('#composeError').classList.remove('hidden'); return; }
       payload.scheduledAt = scheduledAt;
-      const result = await api('/api/schedule', { method:'POST', body:JSON.stringify(payload) });
-      $('#composeDialog').close(); toast(L('定时发送已安排。')); composeFiles = []; renderComposeFiles();
+      await api('/api/schedule', { method:'POST', body:JSON.stringify(payload) });
+      clearLocalComposeDraft(); composeReplaceDraftUid = null;
+      setComposeMinimized(false); $('#composeDialog').close(); toast(L('定时发送已安排。')); composeFiles = []; renderComposeFiles();
       return;
     }
     const result = await api('/api/send', { method:'POST', body:JSON.stringify(payload) });
-    $('#composeDialog').close(); toast(result.warning || result.message || L('邮件已发送。'), Boolean(result.warning)); composeFiles = []; renderComposeFiles();
+    clearLocalComposeDraft(); composeReplaceDraftUid = null;
+    setComposeMinimized(false); $('#composeDialog').close(); toast(result.warning || result.message || L('邮件已发送。'), Boolean(result.warning)); composeFiles = []; renderComposeFiles();
     if (state.folder === 'Sent') await loadMessages();
   } catch (error) { $('#composeError').textContent = error.message; $('#composeError').classList.remove('hidden'); }
   finally { button.disabled = false; button.innerHTML = `<span>${L('发送邮件')}</span><span>↗</span>`; }
 });
-$('#composeMinimize').addEventListener('click', () => $('#composeDialog').close());
+$('#saveDraftButton')?.addEventListener('click', async () => {
+  const button = $('#saveDraftButton'); if (!button || button.disabled) return;
+  $('#composeError').classList.add('hidden');
+  button.disabled = true; const prevText = button.textContent; button.textContent = L('正在保存…');
+  try {
+    const payload = {
+      accountId: $('#composeFrom').value,
+      to: $('#composeTo').value,
+      cc: $('#composeCc').value,
+      bcc: $('#composeBcc')?.value || '',
+      subject: $('#composeSubject').value,
+      text: $('#composeBody').value,
+      attachments: composeFiles,
+      inReplyTo: composeIsReply && composeReplyMeta ? composeReplyMeta.inReplyTo : '',
+      references: composeIsReply && composeReplyMeta ? composeReplyMeta.references : '',
+      replaceUid: composeReplaceDraftUid || undefined
+    };
+    const result = await api('/api/drafts', { method: 'POST', body: JSON.stringify(payload) });
+    if (result?.message?.uid) composeReplaceDraftUid = result.message.uid;
+    clearLocalComposeDraft();
+    toast(L('草稿已保存到邮箱草稿箱。'));
+    if (state.folder === 'Drafts') await loadMessages();
+  } catch (error) { $('#composeError').textContent = error.message; $('#composeError').classList.remove('hidden'); }
+  finally { button.disabled = false; button.textContent = prevText; }
+});
+$('#composeMinimize').addEventListener('click', () => { saveLocalComposeDraft(); setComposeMinimized(true); $('#composeDialog').close(); });
+$('#composeDialog [data-close="composeDialog"]')?.addEventListener('click', () => { clearLocalComposeDraft(); composeReplaceDraftUid = null; setComposeMinimized(false); });
 $('#scheduleEnabled').addEventListener('change', (e) => { $('#scheduleTime').disabled = !e.target.checked; });
 $('#composeFiles').addEventListener('change', async (event) => {
   const files = [...event.target.files]; event.target.value = '';
@@ -889,12 +1207,49 @@ function updateOAuthChoices(provider = $('#providerPreset').value) {
   $('#microsoftOAuthButton').classList.toggle('hidden', !showMicrosoft);
   $('#oauthChoices').classList.toggle('hidden', !showGoogle && !showMicrosoft);
 }
-function openAccountDialog() {
-  $('#accountForm').reset(); $('#providerPreset').value = 'custom'; $('#accountFormError').classList.add('hidden'); $('#connectSubmit').disabled = false;
-  updateOAuthChoices('custom');
+async function openAccountDialog(editAccountId = '') {
+  const form = $('#accountForm');
+  form.reset();
+  $('#accountEditId').value = '';
+  $('#accountDialogTitle').textContent = L(editAccountId ? '编辑邮箱配置' : '连接邮箱');
+  $('#accountDialogIntro').textContent = L(editAccountId ? '修改显示名称、发信签名或更新密码与服务器配置（留空密码保持原有凭据）。' : '支持 Gmail、Outlook、Yahoo、iCloud、Fastmail、163、QQ、Zoho 和自定义域名邮箱。每个账户都会先测试收信与发信连接。');
+  $('#accountProviderRow').classList.toggle('hidden', Boolean(editAccountId));
+  form.elements.email.readOnly = Boolean(editAccountId);
+  form.elements.password.required = !editAccountId;
+  form.elements.password.placeholder = L(editAccountId ? '留空保留当前密码' : '只在本机加密保存，不会回显');
+  ['username', 'password', 'imapHost', 'imapPort', 'imapSecure', 'smtpHost', 'smtpPort', 'smtpSecure'].forEach((n) => {
+    if (form.elements[n]) form.elements[n].disabled = false;
+  });
+  $('#providerPreset').value = 'custom'; $('#accountFormError').classList.add('hidden'); $('#connectSubmit').disabled = false;
+  $('#connectSubmit').innerHTML = `<span>${L(editAccountId ? '保存并验证' : '验证并连接')}</span><span class="button-arrow">→</span>`;
+  updateOAuthChoices(editAccountId ? '' : 'custom');
+  if (editAccountId) {
+    try {
+      const data = await api(`/api/accounts/${encodeURIComponent(editAccountId)}`);
+      const a = data.account;
+      $('#accountEditId').value = a.id;
+      form.elements.label.value = a.label || '';
+      form.elements.email.value = a.email || '';
+      form.elements.username.value = a.username || '';
+      form.elements.imapHost.value = a.imapHost || '';
+      form.elements.imapPort.value = String(a.imapPort || 993);
+      form.elements.imapSecure.checked = Boolean(a.imapSecure);
+      form.elements.smtpHost.value = a.smtpHost || '';
+      form.elements.smtpPort.value = String(a.smtpPort || 465);
+      form.elements.smtpSecure.checked = Boolean(a.smtpSecure);
+      if ($('#accountSignature')) $('#accountSignature').value = state.signatures?.[a.id] || '';
+      if (a.authType === 'oauth') {
+        ['username', 'password', 'imapHost', 'imapPort', 'imapSecure', 'smtpHost', 'smtpPort', 'smtpSecure'].forEach((n) => {
+          if (form.elements[n]) form.elements[n].disabled = true;
+        });
+      }
+    } catch (error) { toast(error.message, true); return; }
+  } else if ($('#accountSignature')) {
+    $('#accountSignature').value = '';
+  }
   $('#accountDialog').showModal();
 }
-$('#topAddButton').addEventListener('click', openAccountDialog); $('#addAccountQuick').addEventListener('click', openAccountDialog); $('#emptyAddButton').addEventListener('click', openAccountDialog);
+$('#topAddButton').addEventListener('click', () => void openAccountDialog()); $('#addAccountQuick').addEventListener('click', () => void openAccountDialog()); $('#emptyAddButton').addEventListener('click', () => void openAccountDialog());
 const presets = {
   google:{imapHost:'imap.gmail.com',imapPort:993,imapSecure:true,smtpHost:'smtp.gmail.com',smtpPort:465,smtpSecure:true},
   microsoft:{imapHost:'outlook.office365.com',imapPort:993,imapSecure:true,smtpHost:'smtp.office365.com',smtpPort:587,smtpSecure:false},
@@ -922,15 +1277,33 @@ $('#providerPreset').addEventListener('change', (event) => {
 });
 $('#accountForm').elements.email.addEventListener('blur', () => { const form=$('#accountForm'); if (!form.elements.username.value) form.elements.username.value=form.elements.email.value; if (!form.elements.label.value) form.elements.label.value=form.elements.email.value.split('@')[0]; });
 $('#accountForm').addEventListener('submit', async (event) => {
-  event.preventDefault(); const form = event.currentTarget; const values = Object.fromEntries(new FormData(form));
+  event.preventDefault(); const form = event.currentTarget;
+  const editId = $('#accountEditId')?.value || '';
+  const values = Object.fromEntries(new FormData(form));
+  const signature = String($('#accountSignature')?.value || '').trim();
+  delete values.signature;
   values.imapSecure=form.elements.imapSecure.checked; values.smtpSecure=form.elements.smtpSecure.checked;
   $('#accountFormError').classList.add('hidden'); const button=$('#connectSubmit'); button.disabled=true; button.innerHTML=`<span class="spinner"></span>${L('正在验证连接…')}`;
   try {
-    const data=await api('/api/accounts',{method:'POST',body:JSON.stringify(values)});
-    $('#accountDialog').close(); toast(data.message || '邮箱已连接。'); await loadAccounts(); await loadFolders();
-    state.accountId=data.account.id; renderAccountNav(); renderAccountFilter(); renderComposeAccounts(); await loadMessages();
+    const data = editId
+      ? await api(`/api/accounts/${encodeURIComponent(editId)}`, { method: 'PUT', body: JSON.stringify(values) })
+      : await api('/api/accounts', { method: 'POST', body: JSON.stringify(values) });
+    const targetId = data?.account?.id || editId;
+    if (targetId) {
+      const nextSigs = { ...(state.signatures || {}) };
+      if (signature) nextSigs[targetId] = signature;
+      else delete nextSigs[targetId];
+      try {
+        const sigRes = await api('/api/preferences/signatures', { method: 'PUT', body: JSON.stringify({ signatures: nextSigs }) });
+        state.signatures = sigRes.signatures || nextSigs;
+      } catch {}
+    }
+    $('#accountDialog').close(); toast(data.message || L(editId ? '邮箱配置已更新。' : '邮箱已连接。'));
+    await loadAccounts(); await loadFolders();
+    if (!editId) state.accountId = data.account.id;
+    renderAccountNav(); renderAccountFilter(); renderComposeAccounts(); await loadMessages();
   } catch(error) { $('#accountFormError').textContent=error.message; $('#accountFormError').classList.remove('hidden'); }
-  finally { button.disabled=false; button.innerHTML=`<span>${L('验证并连接')}</span><span class="button-arrow">→</span>`; }
+  finally { button.disabled=false; button.innerHTML=`<span>${L(editId ? '保存并验证' : '验证并连接')}</span><span class="button-arrow">→</span>`; }
 });
 async function startOAuth(provider) {
   try { const data=await api(`/api/oauth/${provider}/start`); location.href=data.url; }
@@ -940,7 +1313,7 @@ $('#googleOAuthButton').addEventListener('click',()=>startOAuth('google'));
 $('#microsoftOAuthButton').addEventListener('click',()=>startOAuth('microsoft'));
 
 function setSettingsTab(name = 'accounts') {
-  const selected = ['accounts', 'ai', 'translation', 'notifications', 'oauth', 'mcp', 'backup'].includes(name) ? name : 'accounts';
+  const selected = ['accounts', 'ai', 'translation', 'notifications', 'oauth', 'mcp', 'security', 'backup'].includes(name) ? name : 'accounts';
   $$('[data-settings-tab]').forEach((button) => {
     const active = button.dataset.settingsTab === selected;
     button.classList.toggle('active', active); button.setAttribute('aria-selected', String(active));
@@ -961,8 +1334,14 @@ async function openSettings(tab = 'accounts') {
   }
   setSettingsTab(tab);
   if (tab === 'mcp') await loadMcpConfig();
+  if (tab === 'security') await loadSecuritySessions();
 }
-$$('[data-settings-tab]').forEach((button) => button.addEventListener('click', () => { setSettingsTab(button.dataset.settingsTab); if (button.dataset.settingsTab === 'mcp') { void loadMcpConfig(); } else if (button.dataset.settingsTab === 'accounts') { void refreshMailboxStatuses(); } }));
+$$('[data-settings-tab]').forEach((button) => button.addEventListener('click', () => {
+  setSettingsTab(button.dataset.settingsTab);
+  if (button.dataset.settingsTab === 'mcp') { void loadMcpConfig(); }
+  else if (button.dataset.settingsTab === 'accounts') { void refreshMailboxStatuses(); }
+  else if (button.dataset.settingsTab === 'security') { void loadSecuritySessions(); }
+}));
 $('#manageAccountsButton').addEventListener('click', () => { void openSettings('accounts'); });
 $('#settingsAddButton').addEventListener('click',()=>{ $('#settingsDialog').close(); openAccountDialog(); });
 $('#saveDefaultMailbox').addEventListener('click', async () => {
@@ -988,8 +1367,13 @@ async function renderManagedAccounts() {
     const idleLabel=L((({connected:'已连接',connecting:'连接中',reconnecting:'重连中',disabled:'未启用'})[status.idleStatus])||'状态未知');
     const lastSync=status.lastSyncAt?dateLong(status.lastSyncAt):L('尚无成功同步');
     const reconnectError=status.reconnectError?`<span class="managed-sync-error">${L('重连错误：')}${escapeHtml(status.reconnectError)}</span>`:'';
-    return `<div class="managed-account">${accountProviderIcon(a)}<div class="managed-main"><strong>${escapeHtml(a.label||a.email)}</strong><span>${escapeHtml(a.email)} · ${a.authType==='oauth'?L('OAuth 安全授权'):'IMAP / SMTP'}</span><span class="managed-sync-info">IMAP / IDLE：${idleLabel} · ${L('最近成功同步：')}${escapeHtml(lastSync)}${status.reconnectAttempts?` · ${L(' · 重连 ')}${Number(status.reconnectAttempts)}${L(' 次')}`:''}</span>${reconnectError}</div><span class="managed-badge">${L('已连接')}</span><button class="remove-account" data-remove="${escapeHtml(a.id)}" title="${L('移除此账户')}" aria-label="${L('移除此账户')}">×</button></div>`;
+    return `<div class="managed-account">${accountProviderIcon(a)}<div class="managed-main"><strong>${escapeHtml(a.label||a.email)}</strong><span>${escapeHtml(a.email)} · ${a.authType==='oauth'?L('OAuth 安全授权'):'IMAP / SMTP'}</span><span class="managed-sync-info">IMAP / IDLE：${idleLabel} · ${L('最近成功同步：')}${escapeHtml(lastSync)}${status.reconnectAttempts?` · ${L(' · 重连 ')}${Number(status.reconnectAttempts)}${L(' 次')}`:''}</span>${reconnectError}</div><span class="managed-badge">${L('已连接')}</span><button class="edit-account" data-edit="${escapeHtml(a.id)}" title="${L('编辑此账户')}" aria-label="${L('编辑此账户')}">${L('编辑')}</button><button class="remove-account" data-remove="${escapeHtml(a.id)}" title="${L('移除此账户')}" aria-label="${L('移除此账户')}">×</button></div>`;
   }).join('');
+  $$('[data-edit]', root).forEach((button) => button.addEventListener('click', () => {
+    const id = button.dataset.edit;
+    $('#settingsDialog').close();
+    void openAccountDialog(id);
+  }));
   $$('[data-remove]',root).forEach(button=>button.addEventListener('click',async()=>{
     const account=state.accounts.find(a=>a.id===button.dataset.remove); if(!account)return;
     if(!await askConfirm('移除此邮箱账户？',`将从邮汇中移除 ${account.email} 的连接凭据。服务器上的邮件不会被删除。`, '移除账户', true))return;
@@ -1097,16 +1481,122 @@ $('#accountFilter').addEventListener('change',event=>{state.accountId=event.targ
 $('#listFilterTabs').addEventListener('click', (event) => {
   const button = event.target.closest('[data-list-filter]');
   if (!button || button.dataset.listFilter === state.listFilter) return;
+  const prevFilter = state.listFilter;
   state.listFilter = button.dataset.listFilter;
   $('#messageList').scrollTop = 0;
   renderMessages();
+  if ((state.listFilter === 'unread' || prevFilter === 'unread') && (state.hasMore || state.listFilter === 'unread')) {
+    state.cursor = null; state.cursorStack.length = 0; state.cursorDate = 0; state.cursorDateStack.length = 0;
+    void loadMessages();
+  }
 });
-$('#accountNav').addEventListener('click',event=>{const button=event.target.closest('[data-account]');if(!button)return;state.accountId=button.dataset.account;state.cursor=null;state.cursorStack.length=0;renderAccountFilter();renderAccountNav();loadMessages();});
+$('#accountNav').addEventListener('click',event=>{const button=event.target.closest('[data-account]');if(!button)return;state.accountId=button.dataset.account;state.cursor=null;state.cursorStack.length=0;state.cursorDate=0;state.cursorDateStack.length=0;renderAccountFilter();renderAccountNav();loadMessages();});
 $$('.folder-nav [data-folder]').forEach(button=>button.addEventListener('click',()=>setFolder(button.dataset.folder)));
-$('#searchInput').addEventListener('input',event=>{clearTimeout(state.searchTimer);state.query=event.target.value.trim();state.cursor=null;state.cursorStack.length=0;state.searchTimer=setTimeout(loadMessages,350);});
-$('#searchInput').addEventListener('keydown',event=>{if(event.key==='Enter'){clearTimeout(state.searchTimer);state.query=event.target.value.trim();state.cursor=null;state.cursorStack.length=0;loadMessages();}});
-$('#sortButton').addEventListener('click',()=>{state.olderFirst=!state.olderFirst;renderMessages();});
-$('#threadButton').addEventListener('click',()=>{state.threadView=!state.threadView;state.selected=null;state.detail=null;renderMessageListData({messages:state.threadView?[]:state.messages,total:state.total,hasMore:state.hasMore}, 'local');loadMessages();});
+$('#searchInput').addEventListener('input',event=>{clearTimeout(state.searchTimer);state.query=event.target.value.trim();state.cursor=null;state.cursorStack.length=0;state.cursorDate=0;state.cursorDateStack.length=0;state.searchTimer=setTimeout(loadMessages,350);});
+$('#searchInput').addEventListener('keydown',event=>{if(event.key==='Enter'){clearTimeout(state.searchTimer);state.query=event.target.value.trim();state.cursor=null;state.cursorStack.length=0;state.cursorDate=0;state.cursorDateStack.length=0;loadMessages();}});
+$('#searchScope')?.addEventListener('change', (event) => {
+  state.searchScope = event.target.value || 'all';
+  if (state.query) { state.cursor = null; state.cursorStack.length = 0; state.cursorDate = 0; state.cursorDateStack.length = 0; loadMessages(); }
+});
+$('#selectModeButton')?.addEventListener('click', () => {
+  state.selectMode = !state.selectMode;
+  if (!state.selectMode) state.selectedKeys.clear();
+  updateBatchBar();
+  renderMessages();
+});
+$('#batchBar')?.addEventListener('click', async (event) => {
+  const btn = event.target.closest('[data-batch-action]');
+  if (!btn) return;
+  const act = btn.dataset.batchAction;
+  if (act === 'cancel') { state.selectMode = false; state.selectedKeys.clear(); updateBatchBar(); renderMessages(); return; }
+  if (act === 'select-all') {
+    const entries = visibleMessageEntries();
+    const allSelected = entries.length > 0 && entries.every(({ message }) => state.selectedKeys.has(messageActionKey(message)));
+    if (allSelected) state.selectedKeys.clear();
+    else entries.forEach(({ message }) => state.selectedKeys.add(messageActionKey(message)));
+    updateBatchBar(); renderMessages();
+    return;
+  }
+  const items = selectedBatchMessages();
+  if (!items.length) return toast(L('请先选择至少一封邮件。'), true);
+  if (act === 'move') return openMoveFolderDialog(items);
+  await executeBatchAction(act, items);
+});
+async function executeBatchAction(action, items, targetFolder = '') {
+  if (action === 'delete' || action === 'archive' || action === 'spam') {
+    const labelMap = { delete: L('批量移到垃圾箱或彻底删除'), archive: L('批量归档'), spam: L('批量标记为垃圾邮件') };
+    if (!await askConfirm(labelMap[action], I18N_LANG === 'en' ? `Apply this action to ${items.length} selected messages?` : `确定要对已选中的 ${items.length} 封邮件执行此操作吗？`, L('确认执行'), action === 'delete' || action === 'spam')) return;
+  }
+  try {
+    const payload = {
+      items: items.map((m) => ({ accountId: m.accountId, folder: m.folder || state.folder, uid: m.uid })),
+      action,
+      ...(targetFolder ? { targetFolder } : {})
+    };
+    const res = await api('/api/messages/batch-action', { method: 'POST', body: JSON.stringify(payload) });
+    state.selectedKeys.clear();
+    state.selectMode = false;
+    if (res.errors?.length) toast(res.errors.map((e) => e.error).join(' · '), true);
+    else toast(I18N_LANG === 'en' ? `Updated ${res.updated} messages.` : `已批量处理 ${res.updated} 封邮件。`);
+    mailListCache.clear();
+    await loadMessages();
+  } catch (error) { toast(error.message, true); }
+}
+let pendingMoveTargets = [];
+async function openMoveFolderDialog(items) {
+  pendingMoveTargets = Array.isArray(items) ? items : [];
+  if (!pendingMoveTargets.length) return;
+  const select = $('#moveFolderSelect'); if (!select) return;
+  select.replaceChildren();
+  const baseFolders = [
+    ['INBOX', L('收件箱')], ['Archive', L('归档')], ['Spam', L('垃圾邮件')], ['Trash', L('已删除')], ['Sent', L('已发送')], ['Drafts', L('草稿')]
+  ];
+  for (const [val, label] of baseFolders) select.add(new Option(label, val));
+  const accountIds = new Set(pendingMoveTargets.map((m) => m.accountId));
+  if (accountIds.size === 1) {
+    const accId = [...accountIds][0];
+    for (const f of (state.folders || []).filter((x) => x.accountId === accId)) {
+      if (!baseFolders.some(([v]) => v === f.path)) select.add(new Option(`${f.name || f.path}`, f.path));
+    }
+  }
+  $('#moveFolderDialog').showModal();
+}
+$('#moveFolderConfirm')?.addEventListener('click', async () => {
+  const folder = $('#moveFolderSelect')?.value || '';
+  if (!folder || !pendingMoveTargets.length) return;
+  const targets = [...pendingMoveTargets];
+  $('#moveFolderDialog').close();
+  await executeBatchAction('move', targets, folder);
+  pendingMoveTargets = [];
+});
+$('#emptyFolderButton')?.addEventListener('click', async () => {
+  if (state.folder !== 'Trash' && state.folder !== 'Spam') return;
+  const folderName = L(folderTitles[state.folder] || state.folder);
+  if (!await askConfirm(I18N_LANG === 'en' ? `Empty ${folderName}?` : `清空“${folderName}”？`, I18N_LANG === 'en' ? 'All messages in this folder will be permanently deleted and cannot be recovered.' : '此文件夹中的所有邮件将被永久删除，无法恢复。', L('确认清空'), true)) return;
+  try {
+    const res = await api('/api/folder/empty', { method: 'POST', body: JSON.stringify({ folder: state.folder, accountId: state.accountId }) });
+    mailListCache.clear();
+    state.selected = null; state.detail = null; renderDetailPlaceholder();
+    toast(I18N_LANG === 'en' ? `Removed ${res.removed} messages.` : `已永久清空 ${res.removed} 封邮件。`);
+    await loadMessages();
+  } catch (error) { toast(error.message, true); }
+});
+function updateListToolbarButtons() {
+  const sortButton = $('#sortButton');
+  if (sortButton) {
+    sortButton.classList.toggle('active', state.olderFirst);
+    sortButton.setAttribute('aria-pressed', String(state.olderFirst));
+    sortButton.title = L(state.olderFirst ? '按时间排序（最旧在前）' : '按时间排序（最新在前）');
+  }
+  const threadButton = $('#threadButton');
+  if (threadButton) {
+    threadButton.classList.toggle('active', state.threadView);
+    threadButton.setAttribute('aria-pressed', String(state.threadView));
+    threadButton.title = L('会话视图');
+  }
+}
+$('#sortButton').addEventListener('click',()=>{state.olderFirst=!state.olderFirst;updateListToolbarButtons();renderMessageListData({messages:state.olderFirst?[...state.messages]:[...state.messages].reverse(),total:state.total,hasMore:state.hasMore}, 'local');loadMessages();});
+$('#threadButton').addEventListener('click',()=>{state.threadView=!state.threadView;state.selected=null;state.detail=null;updateListToolbarButtons();renderDetailPlaceholder();loadMessages();});
 $('#markAllReadButton').addEventListener('click',async()=>{
   if (state.folder === 'Starred') return toast(L('星标视图不支持批量已读，请进入具体文件夹操作。'), true);
   const button = $('#markAllReadButton');
@@ -1120,9 +1610,9 @@ $('#markAllReadButton').addEventListener('click',async()=>{
   } catch (error) { toast(error.message, true); }
   finally { button.disabled = false; }
 });
-$('#prevPage').addEventListener('click',()=>{if(state.cursorStack.length){state.cursor=state.cursorStack.pop();state.selected=null;loadMessages();}});
-$('#nextPage').addEventListener('click',()=>{if(state.hasMore){state.cursorStack.push(state.cursor);const next={...(state.cursor||{})};for(const message of state.messages){const uid=Number(message.uid);if(!uid)continue;const known=next[message.accountId];if(known===undefined||uid<known)next[message.accountId]=uid;}state.cursor=next;state.selected=null;loadMessages();}});
-$('#logoutButton').addEventListener('click',async()=>{try{await api('/api/logout',{method:'POST'});}catch{}state.accounts=[];state.selected=null;state.detail=null;state.aiConfig=null;state.translationConfig=null;state.aiMessages=[];state.aiContext=null;state.status={...(state.status||{}),authenticated:false};closeAIChat(false);showAuth();toast('工作台已锁定。');});
+$('#prevPage').addEventListener('click',()=>{if(state.cursorStack.length){state.cursor=state.cursorStack.pop();state.cursorDate=state.cursorDateStack.pop()||0;state.selected=null;loadMessages();}});
+$('#nextPage').addEventListener('click',()=>{if(state.hasMore){state.cursorStack.push(state.cursor);state.cursorDateStack.push(state.cursorDate||0);const next={...(state.cursor||{})};for(const message of state.messages){const uid=Number(message.uid);if(!uid)continue;const known=next[message.accountId];if(known===undefined||uid<known)next[message.accountId]=uid;}const oldestDate=state.messages.reduce((min,m)=>{const t=m?.date?new Date(m.date).getTime():0;return t&&(!min||t<min)?t:min;},0);if(oldestDate)state.cursorDate=oldestDate;state.cursor=next;state.selected=null;loadMessages();}});
+$('#logoutButton').addEventListener('click',async()=>{try{await api('/api/logout',{method:'POST'});}catch{}setComposeMinimized(false);state.accounts=[];state.selected=null;state.detail=null;state.aiConfig=null;state.translationConfig=null;state.aiMessages=[];state.aiContext=null;state.status={...(state.status||{}),authenticated:false};closeAIChat(false);showAuth();toast('工作台已锁定。');});
 $('#mobileMenu').addEventListener('click',()=>{$('#sidebar').classList.add('open');$('#sidebarShade').classList.add('visible');});
 $('#mobileCloseSidebar').addEventListener('click',closeSidebar);$('#sidebarShade').addEventListener('click',closeSidebar);
 function closeSidebar(){$('#sidebar').classList.remove('open');$('#sidebarShade').classList.remove('visible');}
@@ -1710,11 +2200,59 @@ async function sendAIMessage(prompt, { intent='chat', context=null, replyContext
   const history = state.aiMessages.filter((item) => !item.error && ['user','assistant'].includes(item.role)).slice(-14).map(({role,content}) => ({role,content}));
   state.aiMessages.push({ role:'user', content:message });
   if (state.aiMessages.length > 60) state.aiMessages = state.aiMessages.slice(-60);
+  persistAiMessages();
+  const assistantMsg = { role:'assistant', content:'', ...(intent === 'reply' && replyContext ? {replyContext} : {}) };
+  state.aiMessages.push(assistantMsg);
+  const assistantIndex = state.aiMessages.length - 1;
   state.aiBusy = true; updateAIControls();
   try {
-    const data = await api('/api/ai/chat', { method:'POST', body:JSON.stringify({ message, history, intent, emailContext:state.aiContext }) });
-    state.aiMessages.push({ role:'assistant', content:data.reply, ...(intent === 'reply' && replyContext ? {replyContext} : {}) });
-  } catch (error) { state.aiMessages.push({ role:'assistant', content:error.message || L('模型请求失败。'), error:true }); }
+    const response = await fetch('/api/ai/chat/stream', {
+      method:'POST',
+      headers:{ 'Content-Type':'application/json' },
+      credentials:'same-origin',
+      body:JSON.stringify({ message, history, intent, emailContext:state.aiContext })
+    });
+    const contentType = String(response.headers.get('content-type') || '');
+    if (!response.ok || !response.body || !contentType.includes('text/event-stream')) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || L('模型请求失败。'));
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue;
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        let payload;
+        try { payload = JSON.parse(raw); } catch { continue; }
+        if (payload.error) throw new Error(payload.error);
+        if (payload.delta) {
+          assistantMsg.content += payload.delta;
+          const bubbles = $$('#aiChatMessages .ai-message.assistant .ai-message-bubble');
+          const lastBubble = bubbles[bubbles.length - 1];
+          if (lastBubble) {
+            lastBubble.textContent = assistantMsg.content;
+            const box = $('#aiChatMessages');
+            if (box) box.scrollTop = box.scrollHeight;
+          } else {
+            renderAIConversation();
+          }
+        }
+        if (payload.done && payload.reply) assistantMsg.content = payload.reply;
+      }
+    }
+    if (!assistantMsg.content) assistantMsg.content = L('模型未返回内容。');
+    persistAiMessages();
+  } catch (error) {
+    state.aiMessages[assistantIndex] = { role:'assistant', content:error.message || L('模型请求失败。'), error:true };
+  }
   finally { state.aiBusy = false; updateAIControls(); }
 }
 async function requestDailyAIDigest() {
@@ -1748,6 +2286,7 @@ function fillAISettingsForm() {
   $('#aiApiKey').placeholder = config.hasApiKey ? L('已保存；留空保留，输入新 Key 可替换') : L('输入模型 API Key');
   $('#aiDailyEnabled').checked = Boolean(config.dailySummaryEnabled);
   $('#aiDailyTime').value = config.dailySummaryTime || '08:00';
+  if ($('#aiDailyTimeZone')) $('#aiDailyTimeZone').value = config.dailySummaryTimeZone || 'Asia/Shanghai';
   renderAIDailyAccounts(config.dailySummaryAccountId || 'all');
   $('#aiDeleteConfig').disabled = !config.configured;
   $('#aiSettingsStatus').textContent = '';
@@ -1760,6 +2299,7 @@ function aiSettingsPayload() {
   return {
     providerName:$('#aiProviderName').value.trim(), baseUrl:$('#aiBaseUrl').value.trim(), model:$('#aiModel').value.trim(), apiKey:$('#aiApiKey').value,
     dailySummaryEnabled:$('#aiDailyEnabled').checked, dailySummaryTime:$('#aiDailyTime').value || '08:00',
+    dailySummaryTimeZone:$('#aiDailyTimeZone')?.value || 'Asia/Shanghai',
     dailySummaryAccountId:$('#aiDailyAccount').value || 'all'
   };
 }
@@ -1781,6 +2321,7 @@ function fillTranslationSettingsForm() {
   const config = state.translationConfig || {};
   const provider = ['niutrans', 'google', 'azure'].includes(config.provider) ? config.provider : 'niutrans';
   $('#translationProvider').value = provider;
+  if ($('#translationTargetLang')) $('#translationTargetLang').value = getTranslationTargetLang();
   $('#niutransAppId').value = ''; $('#niutransApiKey').value = ''; $('#googleApiKey').value = ''; $('#azureApiKey').value = ''; $('#azureRegion').value = '';
   $('#niutransAppId').placeholder = config.hasNiuTransAppId ? L('已保存；留空保留，填写新 App ID 可替换') : L('小牛翻译控制台中的 App ID');
   $('#niutransApiKey').placeholder = config.hasNiuTransApiKey ? L('已保存；留空保留，输入新 Key 可替换') : L('输入小牛翻译 API Key');
@@ -1802,6 +2343,12 @@ $('#aiToggleButton').addEventListener('click', () => {
   if ($('#aiChatPanel').classList.contains('hidden')) openAIChat();
 });
 $('#aiCloseButton').addEventListener('click', () => closeAIChat());
+$('#aiClearChatButton')?.addEventListener('click', () => {
+  state.aiMessages = [];
+  persistAiMessages();
+  renderAIConversation();
+  toast(L('AI 对话历史已清空。'));
+});
 $('#aiSettingsButton').addEventListener('click', openAISettings);
 $('#aiExplainButton').addEventListener('click', () => {
   if (!state.detail) return;
@@ -1966,5 +2513,189 @@ $$('[data-unbind-identity]').forEach((button) => button.addEventListener('click'
   } catch (error) { oauthSettingsStatus(error.message, true); }
   finally { button.disabled = false; }
 }));
+
+// ---- 桌面端列表分栏拖拽调宽 & 设置页键盘导航 ----
+(() => {
+  const applyListWidth = (px) => {
+    const clamped = Math.max(280, Math.min(560, Math.round(px)));
+    document.documentElement.style.setProperty('--yh-list-width', `${clamped}px`);
+    return clamped;
+  };
+  try {
+    const saved = Number(localStorage.getItem('youhui_list_width'));
+    if (Number.isFinite(saved) && saved >= 280 && saved <= 560) applyListWidth(saved);
+  } catch {}
+  const resizer = $('#listResizer');
+  const listPane = $('#listPane');
+  if (resizer && listPane) {
+    resizer.addEventListener('pointerdown', (event) => {
+      if (window.innerWidth <= 800) return;
+      event.preventDefault();
+      const startX = event.clientX;
+      const startWidth = listPane.getBoundingClientRect().width;
+      let latest = startWidth;
+      document.body.classList.add('is-resizing-list');
+      resizer.setPointerCapture?.(event.pointerId);
+      const onMove = (moveEvent) => {
+        latest = applyListWidth(startWidth + (moveEvent.clientX - startX));
+      };
+      const onUp = () => {
+        document.body.classList.remove('is-resizing-list');
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        try { localStorage.setItem('youhui_list_width', String(latest)); } catch {}
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    });
+    resizer.addEventListener('keydown', (event) => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const current = listPane.getBoundingClientRect().width;
+      const next = applyListWidth(current + (event.key === 'ArrowRight' ? 16 : -16));
+      try { localStorage.setItem('youhui_list_width', String(next)); } catch {}
+    });
+  }
+  const settingsNav = $('#settingsNav');
+  if (settingsNav) {
+    settingsNav.addEventListener('keydown', (event) => {
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      const tabs = $$('[data-settings-tab]', settingsNav);
+      const idx = tabs.indexOf(document.activeElement);
+      if (idx < 0) return;
+      event.preventDefault();
+      const delta = (event.key === 'ArrowRight' || event.key === 'ArrowDown') ? 1 : -1;
+      const target = tabs[(idx + delta + tabs.length) % tabs.length];
+      target?.focus();
+      target?.click();
+    });
+  }
+})();
+
+// ---- 翻译目标语言持久化 ----
+$('#translationTargetLang')?.addEventListener('change', (event) => {
+  setTranslationTargetLang(event.target.value);
+});
+
+// ---- 定时发送队列界面 ----
+async function openScheduledDialog() {
+  const list = $('#scheduledList');
+  const status = $('#scheduledStatus');
+  if (!list) return;
+  if (status) { status.textContent = ''; status.classList.remove('error'); }
+  list.innerHTML = `<div class="loading"><span class="spinner"></span>${L('正在读取定时发送队列…')}</div>`;
+  $('#scheduledDialog')?.showModal();
+  try {
+    const data = await api('/api/scheduled');
+    const items = Array.isArray(data?.scheduled) ? data.scheduled : [];
+    if (!items.length) {
+      list.innerHTML = `<div class="settings-empty">${L('当前没有待发送的定时邮件。')}</div>`;
+      return;
+    }
+    list.innerHTML = items.map((item) => {
+      const sent = Boolean(item.sentAt);
+      const timeText = dateLong(item.sentAt || item.scheduledAt);
+      const attBadge = item.attachmentCount ? `<span class="attachment-chip">⌑ ${item.attachmentCount}</span>` : '';
+      return `<article class="scheduled-item ${sent ? 'sent' : ''}">
+        <div class="scheduled-item-main">
+          <strong>${escapeHtml(item.subject || L('(无主题)'))}</strong>
+          <small>${L('收件人：')}${escapeHtml(item.to)}${item.cc ? ` · Cc: ${escapeHtml(item.cc)}` : ''}${item.bcc ? ` · Bcc: ${escapeHtml(item.bcc)}` : ''}</small>
+          <small>${escapeHtml(item.accountLabel || item.accountEmail || '')} · ${sent ? L('已发送于 ') : L('预定于 ')}${escapeHtml(timeText)} ${attBadge}</small>
+        </div>
+        ${sent ? `<span class="managed-badge">${L('已发送')}</span>` : `<button class="button button-quiet scheduled-cancel" type="button" data-cancel-scheduled="${escapeHtml(item.id)}">${L('取消定时')}</button>`}
+      </article>`;
+    }).join('');
+    $$('[data-cancel-scheduled]', list).forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/scheduled/${encodeURIComponent(btn.dataset.cancelScheduled)}`, { method: 'DELETE' });
+        toast(L('定时发送已取消。'));
+        await openScheduledDialog();
+      } catch (err) {
+        if (status) { status.textContent = err.message; status.classList.add('error'); }
+        btn.disabled = false;
+      }
+    }));
+  } catch (error) {
+    list.innerHTML = `<div class="settings-empty">${escapeHtml(error.message)}</div>`;
+  }
+}
+$('#scheduledNavButton')?.addEventListener('click', () => { closeSidebar(); void openScheduledDialog(); });
+$('#viewScheduledButton')?.addEventListener('click', () => { $('#composeDialog')?.close(); void openScheduledDialog(); });
+
+// ---- 工作台安全与设备会话 ----
+function setPasswordStatus(msg, isError = false) {
+  const el = $('#passwordChangeStatus'); if (!el) return;
+  el.textContent = L(msg); el.classList.toggle('error', isError);
+}
+function setSessionsStatus(msg, isError = false) {
+  const el = $('#sessionsStatus'); if (!el) return;
+  el.textContent = L(msg); el.classList.toggle('error', isError);
+}
+async function loadSecuritySessions() {
+  const root = $('#sessionsList'); if (!root) return;
+  setSessionsStatus('');
+  root.innerHTML = `<div class="loading"><span class="spinner"></span>${L('正在读取会话列表…')}</div>`;
+  try {
+    const data = await api('/api/sessions');
+    const list = Array.isArray(data?.sessions) ? data.sessions : [];
+    if (!list.length) {
+      root.innerHTML = `<div class="settings-empty">${L('暂无活跃会话记录。')}</div>`;
+      return;
+    }
+    root.innerHTML = list.map((s) => {
+      const title = s.kind === 'mobile' ? `${s.deviceLabel || L('移动端设备')} · App` : (s.current ? L('当前浏览器会话') : L('其他 Web 浏览器会话'));
+      const seen = s.lastSeenAt ? dateLong(s.lastSeenAt) : '—';
+      const exp = s.expiresAt ? dateLong(s.expiresAt) : '—';
+      return `<div class="session-row">
+        <div class="session-main"><strong>${escapeHtml(title)}${s.current ? ` <span class="managed-badge">${L('当前')}</span>` : ''}</strong><small>${L('最近活跃：')}${escapeHtml(seen)} · ${L('过期时间：')}${escapeHtml(exp)}</small></div>
+        ${s.kind === 'mobile' && s.deviceId ? `<button type="button" class="button button-quiet session-revoke" data-revoke-mobile="${escapeHtml(s.deviceId)}">${L('注销')}</button>` : ''}
+      </div>`;
+    }).join('');
+    $$('[data-revoke-mobile]', root).forEach((btn) => btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        await api(`/api/mobile/sessions/${encodeURIComponent(btn.dataset.revokeMobile)}`, { method: 'DELETE' });
+        await loadSecuritySessions();
+        setSessionsStatus('已注销所选移动设备会话。');
+      } catch (err) { setSessionsStatus(err.message, true); btn.disabled = false; }
+    }));
+  } catch (err) {
+    root.innerHTML = `<div class="settings-empty">${escapeHtml(err.message)}</div>`;
+  }
+}
+$('#refreshSessionsButton')?.addEventListener('click', () => { void loadSecuritySessions(); });
+$('#revokeOtherSessionsButton')?.addEventListener('click', async () => {
+  if (!await askConfirm('注销其他全部设备？', '当前浏览器会保持登录，其他所有网页会话与移动设备都会被踢下线并需重新解锁。', '注销其他会话', true)) return;
+  try {
+    const res = await api('/api/sessions/others', { method: 'DELETE' });
+    await loadSecuritySessions();
+    setSessionsStatus(I18N_LANG === 'en' ? `Revoked ${res.removed || 0} sessions.` : `已注销 ${res.removed || 0} 个其他会话。`);
+  } catch (err) { setSessionsStatus(err.message, true); }
+});
+$('#passwordChangeForm')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const currentPassword = $('#currentWorkPassword')?.value || '';
+  const newPassword = $('#newWorkPassword')?.value || '';
+  const confirmPassword = $('#confirmWorkPassword')?.value || '';
+  const revokeOtherSessions = $('#revokeOtherOnPwChange')?.checked !== false;
+  if (newPassword.length < 12) return setPasswordStatus('工作台密码至少需要 12 位。', true);
+  if (newPassword !== confirmPassword) return setPasswordStatus('两次输入的新密码不一致。', true);
+  const btn = $('#savePasswordButton'); if (btn) btn.disabled = true;
+  setPasswordStatus('正在保存…');
+  try {
+    const res = await api('/api/password', { method: 'POST', body: JSON.stringify({ currentPassword, newPassword, revokeOtherSessions }) });
+    $('#passwordChangeForm').reset();
+    if ($('#revokeOtherOnPwChange')) $('#revokeOtherOnPwChange').checked = true;
+    setPasswordStatus(res.message || '工作台密码已更新。');
+    await loadSecuritySessions();
+  } catch (err) {
+    setPasswordStatus(err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
 
 boot();

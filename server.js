@@ -83,7 +83,8 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS scheduled_emails (
     id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    to_addr TEXT NOT NULL, cc TEXT DEFAULT '', subject TEXT DEFAULT '', body TEXT DEFAULT '',
+    to_addr TEXT NOT NULL, cc TEXT DEFAULT '', bcc TEXT DEFAULT '', subject TEXT DEFAULT '', body TEXT DEFAULT '',
+    in_reply_to TEXT DEFAULT '', references_header TEXT DEFAULT '', attachments_encrypted TEXT DEFAULT '',
     scheduled_at INTEGER NOT NULL, sent_at INTEGER, created_at INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0
   );
   CREATE INDEX IF NOT EXISTS idx_scheduled_due ON scheduled_emails(scheduled_at) WHERE sent_at IS NULL;
@@ -130,6 +131,15 @@ for (const [column, definition] of Object.entries({
 })) {
   if (!db.prepare('PRAGMA table_info(identity_oauth_states)').all().some((item) => item.name === column)) {
     db.exec(`ALTER TABLE identity_oauth_states ADD COLUMN ${column} ${definition}`);
+  }
+}
+// 定时发送补充列（守卫式迁移，兼容旧库）：密送、回复线程头、加密附件
+for (const [column, definition] of Object.entries({
+  bcc: "TEXT DEFAULT ''", in_reply_to: "TEXT DEFAULT ''",
+  references_header: "TEXT DEFAULT ''", attachments_encrypted: "TEXT DEFAULT ''"
+})) {
+  if (!db.prepare('PRAGMA table_info(scheduled_emails)').all().some((item) => item.name === column)) {
+    db.exec(`ALTER TABLE scheduled_emails ADD COLUMN ${column} ${definition}`);
   }
 }
 // 通知事件表的部分索引：必须在守卫迁移补列之后统一创建——
@@ -745,10 +755,17 @@ function markMailboxSynced(accountId) {
   db.prepare('INSERT INTO app_preferences (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
     .run(`mailbox_last_sync:${accountId}`, String(Date.now()));
 }
-async function fetchMessages(account, folderKey, page, limit, query, { beforeUid = null } = {}) {
+function buildSearchTerms(query, scope = 'all') {
+  if (!query) return null;
+  if (scope === 'subject') return { subject: query };
+  if (scope === 'from') return { from: query };
+  return { or: [{ from: query }, { to: query }, { subject: query }, { text: query }] };
+}
+async function fetchMessages(account, folderKey, page, limit, query, { beforeUid = null, beforeDate = null, unreadOnly = false, searchScope = 'all' } = {}) {
   return withImapClient(account, async (client) => {
     const mailboxes = await listMailboxes(account);
     const starredOnly = folderKey === 'Starred';
+    const queryTerms = buildSearchTerms(query, searchScope);
     if (starredOnly) {
       const allStarred = [];
       let matched = 0;
@@ -757,10 +774,11 @@ async function fetchMessages(account, folderKey, page, limit, query, { beforeUid
         let lock;
         try {
           lock = await client.getMailboxLock(mailbox.path, { readOnly: true });
-          let seqs = await client.search({ flagged: true });
+          const criteria = { flagged: true, ...(unreadOnly ? { seen: false } : {}) };
+          let seqs = await client.search(criteria);
           if (!Array.isArray(seqs)) continue;
-          if (query) {
-            const queryMatches = await client.search({ or: [{ from: query }, { to: query }, { subject: query }, { text: query }] });
+          if (queryTerms) {
+            const queryMatches = await client.search(queryTerms);
             const querySet = new Set(Array.isArray(queryMatches) ? queryMatches : []);
             seqs = seqs.filter((seq) => querySet.has(seq));
           }
@@ -771,12 +789,16 @@ async function fetchMessages(account, folderKey, page, limit, query, { beforeUid
           catch { fetched = await client.fetchAll(seqs, { uid: true, envelope: true, flags: true, internalDate: true, size: true }); }
           allStarred.push(...fetched.map((item) => {
             const attachmentCount = countAttachments(item.bodyStructure);
+            const subject = item.envelope?.subject || '(无主题)';
+            const verificationCode = extractVerificationCode(subject);
             return {
               accountId: account.id, accountEmail: account.email, accountLabel: account.label, uid: item.uid, folder: mailbox.path,
-              subject: item.envelope?.subject || '(无主题)', from: messageAddress(item.envelope, 'from'), to: messageAddress(item.envelope, 'to'),
+              subject, from: messageAddress(item.envelope, 'from'), to: messageAddress(item.envelope, 'to'),
               date: item.internalDate || item.envelope?.date || null, unread: !(item.flags || new Set()).has('\\Seen'),
               flagged: (item.flags || new Set()).has('\\Flagged'), size: item.size || 0,
-              attachmentCount, hasAttachments: attachmentCount > 0
+              attachmentCount, hasAttachments: attachmentCount > 0,
+              ...(verificationCode ? { verificationCode } : {}),
+              threadKey: normalizeThreadKey(subject)
             };
           }));
         } catch (error) { console.warn(`Starred search skipped mailbox ${mailbox.path}: ${safeError(error)}`); }
@@ -785,9 +807,14 @@ async function fetchMessages(account, folderKey, page, limit, query, { beforeUid
       allStarred.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
       const start = (page - 1) * limit;
       markMailboxSynced(account.id);
-      // 光标模式（网页版）：只取严格早于 beforeUid 的最新一页，避免翻页间隙新邮件导致重复
-      const windowedStarred = beforeUid ? allStarred.filter((item) => Number(item.uid) < beforeUid) : allStarred;
-      const starredPage = beforeUid ? windowedStarred.slice(0, limit) : windowedStarred.slice(start, start + limit);
+      // 星标跨多文件夹，不同文件夹 UID 空间不互通，优先按 beforeDate 时间游标翻页；未传 beforeDate 时保留 beforeUid 兼容
+      let windowedStarred = allStarred;
+      if (Number.isFinite(beforeDate) && beforeDate > 0) {
+        windowedStarred = allStarred.filter((item) => new Date(item.date || 0).getTime() < beforeDate);
+      } else if (beforeUid) {
+        windowedStarred = allStarred.filter((item) => Number(item.uid) < beforeUid);
+      }
+      const starredPage = (beforeDate || beforeUid) ? windowedStarred.slice(0, limit) : windowedStarred.slice(start, start + limit);
       return { accountId: account.id, path: '*', messages: starredPage, total: matched };
     }
     const knownKeys = ['INBOX', 'Sent', 'Drafts', 'Archive', 'Trash', 'Spam'];
@@ -797,22 +824,19 @@ async function fetchMessages(account, folderKey, page, limit, query, { beforeUid
     try {
       let seqs;
       let total;
+      const baseCriteria = queryTerms && unreadOnly ? { ...queryTerms, seen: false } : (queryTerms || (unreadOnly ? { seen: false } : null));
       if (beforeUid) {
-        // 光标模式：取 uid < beforeUid 中最新的一页；total 保持全量口径，保证 UI 计数稳定。
-        // search 按 seq 升序返回，末尾 limit 个即对应最大的 uid。
-        const queryTerms = query ? { or: [{ from: query }, { to: query }, { subject: query }, { text: query }] } : null;
-        if (query) {
-          const all = await client.search(queryTerms);
+        if (baseCriteria) {
+          const all = await client.search(baseCriteria);
           total = Array.isArray(all) ? all.length : 0;
         } else total = client.mailbox.exists || 0;
         if (beforeUid <= 1) seqs = []; // 游标已到最早；避免向服务器下发非法的 '1:0' 序列区间
         else {
-          const windowed = await client.search(queryTerms ? { ...queryTerms, uid: `1:${beforeUid - 1}` } : { uid: `1:${beforeUid - 1}` });
+          const windowed = await client.search(baseCriteria ? { ...baseCriteria, uid: `1:${beforeUid - 1}` } : { uid: `1:${beforeUid - 1}` });
           seqs = Array.isArray(windowed) ? windowed.slice(-limit) : [];
         }
-      } else if (query) {
-        const queryTerms = { or: [{ from: query }, { to: query }, { subject: query }, { text: query }] };
-        seqs = await client.search(queryTerms);
+      } else if (baseCriteria) {
+        seqs = await client.search(baseCriteria);
         if (!Array.isArray(seqs)) seqs = [];
         seqs = seqs.slice().reverse();
         total = seqs.length;
@@ -830,16 +854,20 @@ async function fetchMessages(account, folderKey, page, limit, query, { beforeUid
       catch { fetched = await client.fetchAll(pageSeqs.join(','), listFields); }
       const messages = fetched.map((item) => {
         const attachmentCount = countAttachments(item.bodyStructure);
+        const subject = item.envelope?.subject || '(无主题)';
+        const verificationCode = extractVerificationCode(subject);
         return {
           accountId: account.id, accountEmail: account.email, accountLabel: account.label, uid: item.uid, folder: pathName,
-          subject: item.envelope?.subject || '(无主题)', from: messageAddress(item.envelope, 'from'), to: messageAddress(item.envelope, 'to'),
+          subject, from: messageAddress(item.envelope, 'from'), to: messageAddress(item.envelope, 'to'),
           date: item.internalDate || item.envelope?.date || null, unread: !(item.flags || new Set()).has('\\Seen'),
           flagged: (item.flags || new Set()).has('\\Flagged'), size: item.size || 0,
           attachmentCount, hasAttachments: attachmentCount > 0,
-          threadKey: normalizeThreadKey(item.envelope?.subject || '')
+          ...(verificationCode ? { verificationCode } : {}),
+          threadKey: normalizeThreadKey(subject)
         };
       });
       messages.sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
+      markMailboxSynced(account.id);
       return { accountId: account.id, path: pathName, messages, total: matched };
     } finally { lock.release(); }
   });
@@ -900,24 +928,67 @@ async function getMailAttachment(account, folderKey, uid, index) {
     } finally { lock.release(); }
   });
 }
-async function mutateMessage(account, folder, uid, action) {
+async function applyMessageMutation(client, mailboxes, folder, range, action, targetFolder = '') {
+  if (action === 'read') await client.messageFlagsAdd(range, ['\\Seen'], { uid: true });
+  else if (action === 'unread') await client.messageFlagsRemove(range, ['\\Seen'], { uid: true });
+  else if (action === 'star') await client.messageFlagsAdd(range, ['\\Flagged'], { uid: true });
+  else if (action === 'unstar') await client.messageFlagsRemove(range, ['\\Flagged'], { uid: true });
+  else if (action === 'archive' || action === 'delete' || action === 'spam') {
+    const key = action === 'archive' ? 'Archive' : action === 'spam' ? 'Spam' : 'Trash';
+    const dest = findFolder(mailboxes, key);
+    if (dest && dest !== folder) await client.messageMove(range, dest, { uid: true });
+    else if (action === 'delete') {
+      try { await client.messageDelete(range, { uid: true }); }
+      catch { await client.messageFlagsAdd(range, ['\\Deleted'], { uid: true }); }
+    } else throw new Error(`此邮箱没有可识别的${action === 'spam' ? '垃圾邮件' : '归档'}文件夹。`);
+  } else if (action === 'move') {
+    const dest = String(targetFolder || '').trim();
+    if (!dest || !mailboxes.some((m) => m.path === dest)) throw new Error('目标文件夹不存在。');
+    if (dest !== folder) await client.messageMove(range, dest, { uid: true });
+  } else throw new Error('不支持此邮件操作。');
+}
+async function mutateMessage(account, folder, uid, action, targetFolder = '') {
   return withImapClient(account, async (client) => {
     const mailboxes = await listMailboxes(account);
     const lock = await client.getMailboxLock(folder || 'INBOX');
     try {
       const id = Number(uid);
       if (!Number.isInteger(id) || id < 1) throw new Error('邮件编号无效。');
-      if (action === 'read') await client.messageFlagsAdd(id, ['\\Seen'], { uid: true });
-      else if (action === 'unread') await client.messageFlagsRemove(id, ['\\Seen'], { uid: true });
-      else if (action === 'star') await client.messageFlagsAdd(id, ['\\Flagged'], { uid: true });
-      else if (action === 'unstar') await client.messageFlagsRemove(id, ['\\Flagged'], { uid: true });
-      else if (action === 'archive' || action === 'delete') {
-        const dest = findFolder(mailboxes, action === 'archive' ? 'Archive' : 'Trash');
-        if (dest && dest !== folder) await client.messageMove(id, dest, { uid: true });
-        else if (action === 'delete') await client.messageFlagsAdd(id, ['\\Deleted'], { uid: true });
-        else throw new Error('此邮箱没有可识别的归档文件夹。');
-      } else throw new Error('不支持此邮件操作。');
+      await applyMessageMutation(client, mailboxes, folder || 'INBOX', id, action, targetFolder);
       return { ok: true };
+    } finally { lock.release(); }
+  });
+}
+async function mutateMessagesBatch(account, folder, uids, action, targetFolder = '') {
+  const valid = [...new Set((uids || []).map(Number).filter((id) => Number.isInteger(id) && id > 0))];
+  if (!valid.length) return 0;
+  return withImapClient(account, async (client) => {
+    const mailboxes = await listMailboxes(account);
+    const lock = await client.getMailboxLock(folder || 'INBOX');
+    try {
+      for (let i = 0; i < valid.length; i += 200) {
+        await applyMessageMutation(client, mailboxes, folder || 'INBOX', valid.slice(i, i + 200).join(','), action, targetFolder);
+      }
+      return valid.length;
+    } finally { lock.release(); }
+  });
+}
+async function emptyFolder(account, folderKey) {
+  if (!['Trash', 'Spam'].includes(folderKey)) throw new Error('仅支持清空“已删除”或“垃圾邮件”文件夹。');
+  return withImapClient(account, async (client) => {
+    const mailboxes = await listMailboxes(account);
+    const pathName = findFolder(mailboxes, folderKey);
+    if (!pathName) return 0;
+    const lock = await client.getMailboxLock(pathName);
+    try {
+      const uids = await client.search({ all: true }, { uid: true });
+      if (!Array.isArray(uids) || !uids.length) return 0;
+      for (let i = 0; i < uids.length; i += 500) {
+        const range = uids.slice(i, i + 500).join(',');
+        try { await client.messageDelete(range, { uid: true }); }
+        catch { await client.messageFlagsAdd(range, ['\\Deleted'], { uid: true }); }
+      }
+      return uids.length;
     } finally { lock.release(); }
   });
 }
@@ -1019,6 +1090,38 @@ app.post('/api/login', (req, res) => {
 app.post('/api/logout', auth, (req, res) => {
   db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(req.sessionHash);
   clearSessionCookie(res, req); clearOAuthFlowCookie(res, req); res.json({ ok: true });
+});
+app.post('/api/password', auth, (req, res) => {
+  const row = db.prepare('SELECT password_hash FROM app_config WHERE id = 1').get();
+  if (!row) return res.status(409).json({ error: '请先完成首次设置。' });
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (!verifyPassword(currentPassword, row.password_hash)) return res.status(401).json({ error: '当前工作台密码不正确。' });
+  if (newPassword.length < 12 || newPassword.length > 1024) return res.status(400).json({ error: '新密码须为 12 到 1024 个字符。' });
+  db.prepare('UPDATE app_config SET password_hash = ? WHERE id = 1').run(hashPassword(newPassword));
+  if (req.body?.revokeOtherSessions === true) {
+    db.prepare('DELETE FROM sessions WHERE token_hash <> ?').run(req.sessionHash);
+  }
+  res.json({ ok: true, message: '工作台密码已更新。' });
+});
+app.get('/api/sessions', auth, (req, res) => {
+  const rows = db.prepare(`SELECT token_hash, kind, device_id, device_label, created_at, last_seen_at, expires_at
+    FROM sessions WHERE expires_at > ? ORDER BY created_at DESC`).all(Date.now());
+  res.json({
+    sessions: rows.map((row) => ({
+      current: row.token_hash === req.sessionHash,
+      kind: row.kind || 'web',
+      deviceId: row.device_id || null,
+      deviceLabel: row.device_label || (row.kind === 'mobile' ? '移动设备' : 'Web 浏览器'),
+      createdAt: row.created_at || 0,
+      lastSeenAt: row.last_seen_at || 0,
+      expiresAt: row.expires_at
+    }))
+  });
+});
+app.delete('/api/sessions/others', auth, (req, res) => {
+  const result = db.prepare('DELETE FROM sessions WHERE token_hash <> ?').run(req.sessionHash);
+  res.json({ ok: true, removed: result.changes });
 });
 app.delete('/api/identity/:provider', auth, (req, res) => {
   const provider = String(req.params.provider);
@@ -1833,7 +1936,7 @@ async function exportBackup(req, res, encrypted, passphrase) {
     try {
       snapshot.transaction(() => {
         snapshot.exec('DELETE FROM sessions; DELETE FROM oauth_states; DELETE FROM identity_oauth_states;');
-        snapshot.exec('DELETE FROM push_devices; DELETE FROM ai_digest_runs; DELETE FROM mcp_approvals; UPDATE notification_events SET webhook_pending=0,webhook_abandoned=1 WHERE webhook_pending=1; UPDATE notification_events SET wxpusher_pending=0,wxpusher_abandoned=1 WHERE wxpusher_pending=1; UPDATE notification_events SET fcm_pending=0,fcm_abandoned=1 WHERE fcm_pending=1;');
+        snapshot.exec('DELETE FROM push_devices; DELETE FROM ai_digest_runs; DELETE FROM mcp_approvals; DELETE FROM mcp_approval_outcomes; UPDATE notification_events SET webhook_pending=0,webhook_abandoned=1 WHERE webhook_pending=1; UPDATE notification_events SET wxpusher_pending=0,wxpusher_abandoned=1 WHERE wxpusher_pending=1; UPDATE notification_events SET fcm_pending=0,fcm_abandoned=1 WHERE fcm_pending=1;');
         snapshot.prepare('DELETE FROM app_preferences WHERE key = ?').run('__system_restore_tx');
       })();
     } finally { snapshot.close(); }
@@ -1907,7 +2010,7 @@ app.post('/api/backup/restore', auth, express.raw({ type: 'application/octet-str
     const destinationTables = backupTableNames(db);
     // 会话/临时状态类表在恢复时只清空、不拷贝内容（导出时也会清空），
     // 其列结构会随版本演进，因此豁免"缺失"与"列结构"严格比对，保证旧备份可恢复。
-    const transientTables = new Set(['sessions', 'oauth_states', 'identity_oauth_states', 'ai_digest_runs', 'push_devices', 'mobile_oauth_codes', 'mcp_approvals']);
+    const transientTables = new Set(['sessions', 'oauth_states', 'identity_oauth_states', 'ai_digest_runs', 'push_devices', 'mobile_oauth_codes', 'mcp_approvals', 'mcp_approval_outcomes']);
     try {
       sourceTables = verifyBackupDatabase(candidate, restoredKey);
       const missingTables = destinationTables.filter((table) => !sourceTables.includes(table) && !transientTables.has(table));
@@ -1978,9 +2081,74 @@ app.post('/api/backup/restore', auth, express.raw({ type: 'application/octet-str
   }
 });
 app.get('/api/presets', auth, (req, res) => res.json({ presets }));
+app.get('/api/preferences/signatures', auth, (req, res) => {
+  const stored = db.prepare('SELECT value FROM app_preferences WHERE key = ?').get('account_signatures')?.value;
+  let signatures = {};
+  if (stored) { try { signatures = decrypt(stored); } catch {} }
+  res.json({ signatures });
+});
+app.put('/api/preferences/signatures', auth, (req, res) => {
+  const incoming = req.body?.signatures && typeof req.body.signatures === 'object' ? req.body.signatures : {};
+  const validAccounts = new Set(db.prepare('SELECT id FROM accounts').all().map((r) => String(r.id)));
+  const cleaned = {};
+  for (const [id, text] of Object.entries(incoming)) {
+    if (validAccounts.has(id)) cleaned[id] = String(text || '').slice(0, 2000);
+  }
+  db.prepare('INSERT INTO app_preferences (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+    .run('account_signatures', encrypt(cleaned));
+  res.json({ signatures: cleaned });
+});
 app.post('/api/accounts/test', auth, async (req, res) => {
   try { const account = normalizeManual(req.body || {}); await verifyAccount(account); res.json({ ok: true, message: 'IMAP 收信与 SMTP 发信连接均已验证。' }); }
   catch (error) { res.status(400).json({ error: safeError(error) }); }
+});
+app.get('/api/accounts/:id', auth, (req, res) => {
+  const account = getAccount(req.params.id);
+  if (!account) return res.status(404).json({ error: '找不到此邮箱账户。' });
+  res.json({
+    account: {
+      id: account.id, label: account.label, email: account.email, provider: account.provider,
+      imapHost: account.imap_host, imapPort: account.imap_port, imapSecure: Boolean(account.imap_secure),
+      smtpHost: account.smtp_host, smtpPort: account.smtp_port, smtpSecure: Boolean(account.smtp_secure),
+      username: account.username, authType: account.auth_type
+    }
+  });
+});
+app.put('/api/accounts/:id', auth, async (req, res) => {
+  try {
+    const existing = getAccount(req.params.id);
+    if (!existing) return res.status(404).json({ error: '找不到此邮箱账户。' });
+    const body = req.body || {};
+    const label = String(body.label ?? existing.label).trim().slice(0, 80) || existing.email;
+    if (existing.auth_type === 'oauth') {
+      db.prepare('UPDATE accounts SET label = ? WHERE id = ?').run(label, existing.id);
+      return res.json({ account: accountSummary({ ...existing, label }), message: '邮箱显示名称已更新。' });
+    }
+    const password = String(body.password || '') || existing.credentials?.password || '';
+    const candidate = normalizeManual({
+      email: existing.email,
+      username: body.username ?? existing.username,
+      label,
+      provider: body.provider ?? existing.provider,
+      imapHost: body.imapHost ?? existing.imap_host,
+      imapPort: body.imapPort ?? existing.imap_port,
+      imapSecure: body.imapSecure ?? Boolean(existing.imap_secure),
+      smtpHost: body.smtpHost ?? existing.smtp_host,
+      smtpPort: body.smtpPort ?? existing.smtp_port,
+      smtpSecure: body.smtpSecure ?? Boolean(existing.smtp_secure),
+      password
+    });
+    const updated = { ...candidate, id: existing.id, created_at: existing.created_at };
+    await verifyAccount(updated);
+    db.prepare(`UPDATE accounts SET label=@label, provider=@provider, imap_host=@imap_host, imap_port=@imap_port, imap_secure=@imap_secure,
+      smtp_host=@smtp_host, smtp_port=@smtp_port, smtp_secure=@smtp_secure, username=@username, credentials=@credentials WHERE id=@id`)
+      .run({ ...updated, credentials: encrypt(updated.credentials) });
+    stopNotificationIdle(existing.id);
+    evictPooledImap(existing.id);
+    mailboxListCache.delete(existing.id);
+    scheduleNotificationSweep(0);
+    res.json({ account: accountSummary(updated), message: '邮箱配置已验证并更新。' });
+  } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 app.post('/api/accounts', auth, async (req, res) => {
   try {
@@ -1998,6 +2166,12 @@ app.delete('/api/accounts/:id', auth, (req, res) => {
   evictPooledImap(req.params.id);
   mailboxListCache.delete(req.params.id);
   db.prepare('DELETE FROM app_preferences WHERE key = ? AND value = ?').run('default_account_id', req.params.id);
+  const sigPref = getAppPref('account_signatures', null);
+  if (sigPref && typeof sigPref === 'object' && Object.prototype.hasOwnProperty.call(sigPref, req.params.id)) {
+    const nextSigs = { ...sigPref };
+    delete nextSigs[req.params.id];
+    setAppPref('account_signatures', nextSigs);
+  }
   db.prepare('DELETE FROM notification_checkpoints WHERE account_id=?').run(req.params.id);
   db.prepare('DELETE FROM notification_events WHERE account_id=?').run(req.params.id);
   scheduleNotificationSweep(0);
@@ -2032,10 +2206,61 @@ app.post('/api/folder/read-all', auth, async (req, res) => {
     res.json({ ok: true, updated, errors });
   } catch (error) { res.status(500).json({ error: safeError(error) }); }
 });
+app.post('/api/folder/empty', auth, async (req, res) => {
+  try {
+    const folder = String(req.body?.folder || '').slice(0, 200);
+    const accountFilter = String(req.body?.accountId || 'all');
+    if (!['Trash', 'Spam'].includes(folder)) return res.status(400).json({ error: '仅支持清空“已删除”或“垃圾邮件”文件夹。' });
+    let accounts = db.prepare('SELECT * FROM accounts ORDER BY created_at').all().map(mapAccount);
+    if (accountFilter !== 'all') accounts = accounts.filter((account) => account.id === accountFilter);
+    if (!accounts.length) return res.status(404).json({ error: '找不到此邮箱账户。' });
+    let removed = 0;
+    const errors = [];
+    for (const account of accounts) {
+      try { removed += await emptyFolder(account, folder); }
+      catch (error) { errors.push({ accountId: account.id, error: safeError(error) }); }
+    }
+    res.json({ ok: true, removed, errors });
+  } catch (error) { res.status(500).json({ error: safeError(error) }); }
+});
+app.post('/api/messages/batch-action', auth, async (req, res) => {
+  try {
+    const action = String(req.body?.action || '');
+    const targetFolder = String(req.body?.targetFolder || '').slice(0, 200);
+    const items = Array.isArray(req.body?.items) ? req.body.items.slice(0, 200) : [];
+    if (!['read', 'unread', 'star', 'unstar', 'archive', 'spam', 'delete', 'move'].includes(action)) {
+      return res.status(400).json({ error: '不支持此批量邮件操作。' });
+    }
+    if (!items.length) return res.status(400).json({ error: '请先选择至少一封邮件。' });
+    const grouped = new Map();
+    for (const item of items) {
+      const accountId = String(item?.accountId || '').trim();
+      const folder = String(item?.folder || 'INBOX').slice(0, 200);
+      const uid = Number(item?.uid);
+      if (!accountId || !Number.isInteger(uid) || uid < 1) continue;
+      const key = `${accountId}\0${folder}`;
+      if (!grouped.has(key)) grouped.set(key, { accountId, folder, uids: [] });
+      grouped.get(key).uids.push(uid);
+    }
+    let updated = 0;
+    const errors = [];
+    for (const group of grouped.values()) {
+      const account = getAccount(group.accountId);
+      if (!account) { errors.push({ accountId: group.accountId, error: '找不到此邮箱账户。' }); continue; }
+      try { updated += await mutateMessagesBatch(account, group.folder, group.uids, action, targetFolder); }
+      catch (error) { errors.push({ accountId: group.accountId, error: safeError(error) }); }
+    }
+    res.json({ ok: errors.length === 0, updated, errors });
+  } catch (error) { res.status(400).json({ error: safeError(error) }); }
+});
 app.get('/api/mail', auth, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX').slice(0, 200);
   const accountFilter = String(req.query.accountId || 'all');
   const query = String(req.query.q || '').trim().slice(0, 200);
+  const unreadOnly = String(req.query.unreadOnly || '') === '1';
+  const searchScope = ['all', 'subject', 'from'].includes(String(req.query.searchScope || '')) ? String(req.query.searchScope) : 'all';
+  const beforeDateRaw = Number(req.query.beforeDate || 0);
+  const beforeDate = Number.isFinite(beforeDateRaw) && beforeDateRaw > 0 ? beforeDateRaw : null;
   const page = Math.max(1, Math.min(1000, Number(req.query.page) || 1));
   const limit = Math.max(1, Math.min(50, Number(req.query.limit) || 30));
   // beforeUid 既支持全局数字游标（单账户语义），也支持按账户的 JSON 对象游标
@@ -2069,7 +2294,7 @@ app.get('/api/mail', auth, async (req, res) => {
     if (accountFilter !== 'all') accounts = accounts.filter((a) => a.id === accountFilter);
     const results = await Promise.all(accounts.map(async (account) => {
       const accountBefore = typeof beforeUids === 'number' ? beforeUids : beforeUids instanceof Map ? (beforeUids.get(account.id) || null) : null;
-      try { return await fetchMessages(account, folder, page, limit, query, { beforeUid: accountBefore }); }
+      try { return await fetchMessages(account, folder, page, limit, query, { beforeUid: accountBefore, beforeDate, unreadOnly, searchScope }); }
       catch (error) { return { accountId: account.id, path: null, messages: [], total: 0, error: safeError(error) }; }
     }));
     const messages = results.flatMap((result) => result.messages).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
@@ -2134,10 +2359,25 @@ app.post('/api/message/:accountId/:uid/action', auth, async (req, res) => {
   try {
     const account = getAccount(req.params.accountId);
     if (!account) return res.status(404).json({ error: '找不到此邮箱账户。' });
-    res.json(await mutateMessage(account, String(req.body?.folder || 'INBOX').slice(0, 200), req.params.uid, String(req.body?.action || '')));
+    res.json(await mutateMessage(account, String(req.body?.folder || 'INBOX').slice(0, 200), req.params.uid, String(req.body?.action || ''), String(req.body?.targetFolder || '').slice(0, 200)));
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
-// "已发送"副本的原始 MIME 用 nodemailer 的 buffer 流传输构造，与实际发送走同一 MIME 引擎，
+function parseIncomingAttachments(incoming = []) {
+  const incomingAttachments = Array.isArray(incoming) ? incoming : [];
+  if (incomingAttachments.length > 10) throw new Error('单封邮件最多添加 10 个附件。');
+  let attachmentBytes = 0;
+  return incomingAttachments.map((file) => {
+    const encoded = String(file?.content || '');
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error('附件数据格式无效。');
+    const buffer = Buffer.from(encoded, 'base64');
+    attachmentBytes += buffer.length;
+    if (buffer.length > 15 * 1024 * 1024 || attachmentBytes > 18 * 1024 * 1024) throw new Error('附件总大小不能超过 18 MB，且单个文件不能超过 15 MB。');
+    const filename = String(file?.filename || 'attachment').replace(/[\\/\x00-\x1f\x7f]/g, '_').slice(0, 180) || 'attachment';
+    const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(String(file?.contentType || '')) ? String(file.contentType) : 'application/octet-stream';
+    return { filename, contentType, buffer };
+  });
+}
+// "已发送"/草稿的原始 MIME 用 nodemailer 的 buffer 流传输构造，与实际发送走同一 MIME 引擎，
 // 避免手工拼接头部折叠、附件编码等边界问题；Bcc 不传入，副本头不含密送对象。
 const sentCopyComposer = nodemailer.createTransport({ streamTransport: 'buffer', buffer: true, newline: 'crlf', textEncoding: 'base64' });
 async function rawSentMessage({ email, label, to, cc, subject, text, messageId, inReplyTo, references, attachments = [] }) {
@@ -2148,6 +2388,38 @@ async function rawSentMessage({ email, label, to, cc, subject, text, messageId, 
   });
   return info.message;
 }
+app.post('/api/drafts', auth, async (req, res) => {
+  try {
+    const account = getAccount(String(req.body?.accountId || ''));
+    if (!account) return res.status(404).json({ error: '请选择发件邮箱。' });
+    const to = String(req.body?.to || '').slice(0, 5000);
+    const cc = String(req.body?.cc || '').slice(0, 5000);
+    const subject = String(req.body?.subject || '').slice(0, 998);
+    const body = String(req.body?.text ?? req.body?.body ?? '').slice(0, 500_000);
+    if (!to.trim() && !subject.trim() && !body.trim()) return res.status(400).json({ error: '草稿内容不能全部为空。' });
+    const attachments = parseIncomingAttachments(req.body?.attachments);
+    const replaceUid = Number(req.body?.replaceUid || 0);
+    await withFreshAccount(account, async (fresh) => withImapClient(fresh, async (imap) => {
+      const mailboxes = await listMailboxes(fresh);
+      const draftsFolder = findFolder(mailboxes, 'Drafts');
+      if (!draftsFolder) throw new Error('此邮箱没有可识别的草稿文件夹。');
+      const source = await rawSentMessage({
+        email: fresh.email, label: fresh.label, to, cc, subject, text: body,
+        messageId: `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`,
+        inReplyTo: req.body?.inReplyTo || undefined, references: req.body?.references || undefined, attachments
+      });
+      await imap.append(draftsFolder, source, ['\\Draft', '\\Seen']);
+      if (Number.isInteger(replaceUid) && replaceUid > 0) {
+        const lock = await imap.getMailboxLock(draftsFolder);
+        try {
+          try { await imap.messageDelete(replaceUid, { uid: true }); }
+          catch { await imap.messageFlagsAdd(replaceUid, ['\\Deleted'], { uid: true }); }
+        } finally { lock.release(); }
+      }
+    }));
+    res.json({ ok: true, message: '草稿已保存到邮箱草稿箱。' });
+  } catch (error) { res.status(400).json({ error: safeError(error) }); }
+});
 app.post('/api/send', auth, async (req, res) => {
   try {
     const account = getAccount(String(req.body?.accountId || ''));
@@ -2156,19 +2428,7 @@ app.post('/api/send', auth, async (req, res) => {
     if (!String(to || '').trim()) return res.status(400).json({ error: '请填写收件人。' });
     if (!String(subject || '').trim() && !String(text || '').trim()) return res.status(400).json({ error: '邮件主题和正文不能同时为空。' });
     const body = String(text || '').slice(0, 500_000);
-    const incomingAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
-    if (incomingAttachments.length > 10) return res.status(400).json({ error: '单封邮件最多添加 10 个附件。' });
-    let attachmentBytes = 0;
-    const attachments = incomingAttachments.map((file) => {
-      const encoded = String(file?.content || '');
-      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw new Error('附件数据格式无效。');
-      const buffer = Buffer.from(encoded, 'base64');
-      attachmentBytes += buffer.length;
-      if (buffer.length > 15 * 1024 * 1024 || attachmentBytes > 18 * 1024 * 1024) throw new Error('附件总大小不能超过 18 MB，且单个文件不能超过 15 MB。');
-      const filename = String(file?.filename || 'attachment').replace(/[\\/\x00-\x1f\x7f]/g, '_').slice(0, 180) || 'attachment';
-      const contentType = /^[\w.+-]+\/[\w.+-]+$/.test(String(file?.contentType || '')) ? String(file.contentType) : 'application/octet-stream';
-      return { filename, contentType, buffer };
-    });
+    const attachments = parseIncomingAttachments(req.body?.attachments);
     const sendResult = await withFreshAccount(account, async (fresh) => {
       const messageId = `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`;
       const transport = makeSmtp(fresh);
@@ -2198,24 +2458,44 @@ app.post('/api/schedule', auth, async (req, res) => {
   try {
     const account = getAccount(String(req.body?.accountId || ''));
     if (!account) return res.status(404).json({ error: '请选择发件邮箱。' });
-    const to = String(req.body?.to || '').trim();
+    const to = String(req.body?.to || '').trim().slice(0, 5000);
     if (!to) return res.status(400).json({ error: '请填写收件人。' });
-    const subject = String(req.body?.subject || '');
-    const body = String(req.body?.body || '').slice(0, 500_000);
+    const subject = String(req.body?.subject || '').slice(0, 998);
+    // 兼容前端发送 text 或 body 字段
+    const body = String(req.body?.text ?? req.body?.body ?? '').slice(0, 500_000);
     if (!subject.trim() && !body.trim()) return res.status(400).json({ error: '邮件主题和正文不能同时为空。' });
-    const cc = String(req.body?.cc || '');
+    const cc = String(req.body?.cc || '').slice(0, 5000);
+    const bcc = String(req.body?.bcc || '').slice(0, 5000);
+    const inReplyTo = String(req.body?.inReplyTo || '').slice(0, 500);
+    const references = String(req.body?.references || '').slice(0, 2000);
+    const attachments = parseIncomingAttachments(req.body?.attachments);
+    const attachmentsEncrypted = attachments.length
+      ? encrypt(attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, content: a.buffer.toString('base64') })))
+      : '';
     const scheduledAt = Number(req.body?.scheduledAt);
     if (!Number.isSafeInteger(scheduledAt) || scheduledAt <= Date.now() || scheduledAt > Date.now() + 365 * 24 * 60 * 60_000) {
       return res.status(400).json({ error: '定时发送时间必须在当前时间到一年之间。' });
     }
-    const result = db.prepare('INSERT INTO scheduled_emails (account_id,to_addr,cc,subject,body,scheduled_at,created_at) VALUES (?,?,?,?,?,?,?)')
-      .run(account.id, to, cc, subject.slice(0, 998), body, scheduledAt, Date.now());
+    const result = db.prepare(`INSERT INTO scheduled_emails
+      (account_id,to_addr,cc,bcc,subject,body,in_reply_to,references_header,attachments_encrypted,scheduled_at,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(account.id, to, cc, bcc, subject, body, inReplyTo, references, attachmentsEncrypted, scheduledAt, Date.now());
     res.json({ ok: true, id: result.lastInsertRowid, scheduledAt });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 app.get('/api/scheduled', auth, (req, res) => {
-  const rows = db.prepare('SELECT s.id, s.to_addr, s.cc, s.subject, s.scheduled_at, s.sent_at, a.label AS account_label, a.email AS account_email FROM scheduled_emails s JOIN accounts a ON a.id = s.account_id ORDER BY s.scheduled_at ASC LIMIT 100').all();
-  res.json({ scheduled: rows.map((r) => ({ id: r.id, to: r.to_addr, cc: r.cc, subject: r.subject, scheduledAt: r.scheduled_at, sentAt: r.sent_at, accountLabel: r.account_label, accountEmail: r.account_email })) });
+  const rows = db.prepare(`SELECT s.id, s.account_id, s.to_addr, s.cc, s.bcc, s.subject, s.scheduled_at, s.sent_at,
+    s.attachments_encrypted, a.label AS account_label, a.email AS account_email
+    FROM scheduled_emails s JOIN accounts a ON a.id = s.account_id ORDER BY s.scheduled_at ASC LIMIT 100`).all();
+  res.json({ scheduled: rows.map((r) => {
+    let attachmentCount = 0;
+    if (r.attachments_encrypted) { try { attachmentCount = decrypt(r.attachments_encrypted).length; } catch {} }
+    return {
+      id: r.id, accountId: r.account_id, to: r.to_addr, cc: r.cc, bcc: r.bcc || '',
+      subject: r.subject, scheduledAt: r.scheduled_at, sentAt: r.sent_at,
+      attachmentCount, accountLabel: r.account_label, accountEmail: r.account_email
+    };
+  }) });
 });
 app.delete('/api/scheduled/:id', auth, (req, res) => {
   const result = db.prepare('DELETE FROM scheduled_emails WHERE id = ? AND sent_at IS NULL').run(Number(req.params.id));
@@ -2229,11 +2509,40 @@ async function deliverScheduledEmails() {
     const account = getAccount(row.account_id);
     if (!account) { db.prepare('UPDATE scheduled_emails SET sent_at = ? WHERE id = ?').run(Date.now(), row.id); continue; }
     try {
+      let attachments = [];
+      if (row.attachments_encrypted) {
+        try {
+          attachments = decrypt(row.attachments_encrypted).map((a) => ({
+            filename: a.filename, contentType: a.contentType, buffer: Buffer.from(a.content, 'base64')
+          }));
+        } catch {}
+      }
       await withFreshAccount(account, async (fresh) => {
+        const messageId = `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`;
         const transport = makeSmtp(fresh);
         try {
-          await transport.sendMail({ from: { name: fresh.label, address: fresh.email }, to: row.to_addr, cc: row.cc, subject: row.subject, text: row.body });
+          await transport.sendMail({
+            from: { name: fresh.label, address: fresh.email },
+            to: row.to_addr, cc: row.cc, bcc: row.bcc || '',
+            subject: row.subject, text: row.body,
+            messageId,
+            inReplyTo: row.in_reply_to || undefined,
+            references: row.references_header || undefined,
+            attachments: attachments.map((a) => ({ filename: a.filename, content: a.buffer, contentType: a.contentType }))
+          });
         } finally { transport.close(); }
+        try {
+          await withImapClient(fresh, async (imap) => {
+            const sentFolder = findFolder(await listMailboxes(fresh), 'Sent');
+            if (!sentFolder) return;
+            const source = await rawSentMessage({
+              email: fresh.email, label: fresh.label, to: row.to_addr, cc: row.cc,
+              subject: row.subject, text: row.body, messageId,
+              inReplyTo: row.in_reply_to || undefined, references: row.references_header || undefined, attachments
+            });
+            await imap.append(sentFolder, source, ['\\Seen']);
+          });
+        } catch (error) { console.error('Scheduled sent copy save:', safeError(error)); }
       });
       db.prepare('UPDATE scheduled_emails SET sent_at = ? WHERE id = ?').run(Date.now(), row.id);
     } catch (error) {
@@ -2244,14 +2553,14 @@ async function deliverScheduledEmails() {
   }
 }
 
-async function sendMcpMail(account, { to, cc = '', bcc = '', subject = '', text = '' }) {
+async function sendMcpMail(account, { to, cc = '', bcc = '', subject = '', text = '', inReplyTo = '', references = '' }) {
   return withFreshAccount(account, async (fresh) => {
     const messageId = `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`;
     const transport = makeSmtp(fresh);
     try {
       await transport.sendMail({
         from: { name: fresh.label, address: fresh.email }, to, cc, bcc,
-        subject, text, messageId
+        subject, text, messageId, inReplyTo: inReplyTo || undefined, references: references || undefined
       });
     } finally { transport.close(); }
     let sentCopySaved = false;
@@ -2259,7 +2568,7 @@ async function sendMcpMail(account, { to, cc = '', bcc = '', subject = '', text 
       sentCopySaved = await withImapClient(fresh, async (imap) => {
         const sentFolder = findFolder(await listMailboxes(fresh), 'Sent');
         if (!sentFolder) return false;
-        const source = await rawSentMessage({ email: fresh.email, label: fresh.label, to, cc, subject, text, messageId });
+        const source = await rawSentMessage({ email: fresh.email, label: fresh.label, to, cc, subject, text, messageId, inReplyTo: inReplyTo || undefined, references: references || undefined });
         await imap.append(sentFolder, source, ['\\Seen']);
         return true;
       });
@@ -2475,7 +2784,7 @@ app.get('/api/oauth/:provider/start', auth, (req, res) => {
   res.json({ url: url.toString() });
 });
 attachAI({ app, auth, db, encrypt, decrypt, mapAccount, withFreshAccount, makeImap, simpleParser });
-attachMcp({ app, auth, db, hash, encrypt, decrypt, mapAccount, listMailboxes, fetchMessages, getMailDetail, mutateMessage, sendMessage: sendMcpMail, safeError });
+attachMcp({ app, auth, db, hash, encrypt, decrypt, mapAccount, listMailboxes, fetchMessages, getMailDetail, mutateMessage, mutateMessagesBatch, sendMessage: sendMcpMail, safeError });
 app.use('/api', (req, res) => res.status(404).json({ error: '接口不存在。' }));
 app.get('*path', (req, res) => {
   // index.html 不缓存，保证发版后浏览器立即拿到新的资源引用

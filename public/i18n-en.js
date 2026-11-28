@@ -801,5 +801,7 @@ window.YouhuiI18n = { en: {
 '此邮件已在“已删除”文件夹中，删除后无法恢复。': 'This message is already in Trash and cannot be recovered once deleted.',
 '彻底删除': 'Delete forever',
 '邮件已移到垃圾箱': 'Moved to Trash',
-'选择邮件：': 'Select message: '
+'选择邮件：': 'Select message: ',
+'展开其他文件夹': 'Expand other folders',
+'收起其他文件夹': 'Collapse other folders'
 } };

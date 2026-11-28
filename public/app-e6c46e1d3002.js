@@ -358,12 +358,47 @@ async function loadFolders() {
   try { state.folders = (await api('/api/folders')).folders; } catch { state.folders = []; }
   renderCustomFolders();
 }
+const CUSTOM_FOLDERS_COLLAPSED_KEY = 'youhui_custom_folders_collapsed_v1';
+function isCustomFoldersCollapsed() {
+  try {
+    const saved = localStorage.getItem(CUSTOM_FOLDERS_COLLAPSED_KEY);
+    return saved === null ? true : saved !== 'false';
+  } catch { return true; }
+}
 function renderCustomFolders() {
   const root = $('#customFolderNav'); if (!root) return;
   const knownNames = new Set(['inbox','sent','sent items','已发送','已发邮件','draft','drafts','草稿','archive','all mail','所有邮件','归档','trash','deleted items','deleted messages','已删除','垃圾箱','junk','spam','bulk','垃圾邮件']);
   const items = state.folders.filter((f) => !knownNames.has(String(f.name || f.path).split('/').at(-1).toLowerCase()) && String(f.path).toUpperCase() !== 'INBOX');
-  root.innerHTML = items.length ? `<div class="custom-label">${L('其他文件夹')}</div>` + items.map((f) => `<button class="nav-item custom-folder-item ${state.folder === f.path && state.accountId === f.accountId ? 'active' : ''}" data-custom-path="${escapeHtml(f.path)}" data-account="${escapeHtml(f.accountId)}" title="${escapeHtml(f.path)}"><span class="nav-icon">▤</span><span class="account-label">${escapeHtml(f.name || f.path)}</span><small class="custom-account-label">${escapeHtml(f.accountEmail)}</small></button>`).join('') : '';
-  root.querySelectorAll('[data-custom-path]').forEach((button) => button.addEventListener('click', () => { state.folder=button.dataset.customPath; state.accountId=button.dataset.account; state.cursor=null;state.cursorStack.length=0; state.selected=null; state.detail=null; renderTitles(); renderAccountFilter(); renderAccountNav(); renderCustomFolders(); renderDetailPlaceholder(); loadMessages(); closeSidebar(); }));
+  if (!items.length) { root.innerHTML = ''; return; }
+  const hasActiveCustom = items.some((f) => state.folder === f.path && state.accountId === f.accountId);
+  const collapsed = hasActiveCustom ? false : isCustomFoldersCollapsed();
+  const toggleLabel = collapsed ? L('展开其他文件夹') : L('收起其他文件夹');
+  root.innerHTML = `
+    <button type="button" class="custom-folder-toggle" aria-expanded="${!collapsed}" aria-controls="customFolderList" title="${escapeHtml(toggleLabel)}">
+      <span class="custom-label">${L('其他文件夹')}<span class="custom-folder-count">${items.length}</span></span>
+      <span class="custom-folder-caret" aria-hidden="true">${collapsed ? '▸' : '▾'}</span>
+    </button>
+    <div id="customFolderList" class="custom-folder-list ${collapsed ? 'hidden' : ''}">
+      ${items.map((f) => `<button class="nav-item custom-folder-item ${state.folder === f.path && state.accountId === f.accountId ? 'active' : ''}" data-custom-path="${escapeHtml(f.path)}" data-account="${escapeHtml(f.accountId)}" title="${escapeHtml(f.path)}"><span class="nav-icon">▤</span><span class="account-label">${escapeHtml(f.name || f.path)}</span><small class="custom-account-label">${escapeHtml(f.accountEmail)}</small></button>`).join('')}
+    </div>`;
+  const toggleBtn = $('.custom-folder-toggle', root);
+  toggleBtn?.addEventListener('click', () => {
+    const listEl = $('#customFolderList', root);
+    const nextCollapsed = !listEl.classList.contains('hidden');
+    listEl.classList.toggle('hidden', nextCollapsed);
+    toggleBtn.setAttribute('aria-expanded', String(!nextCollapsed));
+    toggleBtn.title = nextCollapsed ? L('展开其他文件夹') : L('收起其他文件夹');
+    const caret = $('.custom-folder-caret', toggleBtn);
+    if (caret) caret.textContent = nextCollapsed ? '▸' : '▾';
+    try { localStorage.setItem(CUSTOM_FOLDERS_COLLAPSED_KEY, String(nextCollapsed)); } catch {}
+  });
+  root.querySelectorAll('[data-custom-path]').forEach((button) => button.addEventListener('click', () => {
+    state.folder = button.dataset.customPath; state.accountId = button.dataset.account;
+    state.cursor = null; state.cursorStack.length = 0; state.cursorDate = 0; state.cursorDateStack.length = 0;
+    state.selected = null; state.detail = null;
+    $$('.folder-nav .nav-item').forEach((item) => item.classList.remove('active'));
+    renderTitles(); renderAccountFilter(); renderAccountNav(); renderCustomFolders(); renderDetailPlaceholder(); loadMessages(); closeSidebar();
+  }));
 }
 function renderAccountNav() {
   const root = $('#accountNav');
@@ -394,7 +429,7 @@ function setFolder(folder) {
   state.folder = folder; state.cursor = null; state.cursorStack.length = 0; state.cursorDate = 0; state.cursorDateStack.length = 0; state.selected = null; state.detail = null;
   state.selectMode = false; state.selectedKeys.clear(); updateBatchBar();
   $$('.folder-nav .nav-item').forEach((button) => button.classList.toggle('active', button.dataset.folder === folder));
-  renderTitles(); renderDetailPlaceholder(); loadMessages();
+  renderCustomFolders(); renderTitles(); renderDetailPlaceholder(); loadMessages();
 }
 function renderTitles() {
   const title = L(folderTitles[state.folder] || state.folder);

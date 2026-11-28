@@ -2166,3 +2166,59 @@ html.dark .mail-body iframe,
   .scheduled-item,
   .session-row { flex-direction: column; align-items: stretch; }
 }
+
+.custom-folder-nav {
+  max-height: none;
+  overflow: visible;
+}
+.custom-folder-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 10px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--yh-text-muted);
+  cursor: pointer;
+}
+.custom-folder-toggle:hover {
+  background: var(--yh-bg-hover);
+  color: var(--yh-text-main);
+}
+.custom-folder-toggle .custom-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+}
+.custom-folder-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--yh-bg-hover);
+  color: var(--yh-text-sec);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.custom-folder-caret {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--yh-text-muted);
+}
+.custom-folder-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.custom-folder-list.hidden {
+  display: none;
+}

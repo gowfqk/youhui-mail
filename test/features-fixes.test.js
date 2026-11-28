@@ -95,6 +95,8 @@ test('UI templates expose new controls without inline styles or scripts', () => 
   assert.equal(/\sstyle\s*=/i.test(html), false, 'index.html must not contain inline style=');
   const inlineScripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
   assert.ok(inlineScripts.every((m) => /\bsrc\s*=/.test(m[1]) && m[2].trim() === ''));
+  const appSource = fs.readFileSync(path.join(ROOT, 'public/app.js'), 'utf8');
+  assert.ok(appSource.includes('custom-folder-toggle') && appSource.includes('customFolderList'), 'custom folders should be collapsible');
 });
 
 test('MCP supports non-delete batch manage_email, reply headers on send_email, and get_approval_status', async () => {

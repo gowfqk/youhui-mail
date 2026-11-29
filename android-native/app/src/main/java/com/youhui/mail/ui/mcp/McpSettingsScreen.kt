@@ -341,11 +341,30 @@ fun McpSettingsScreen(
             }
 
             // ---------- 待确认操作 ----------
-            Text(
-                "待确认操作",
-                style = MaterialTheme.typography.titleSmall,
-                modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)
-            )
+            Row(Modifier.fillMaxWidth().padding(top = 10.dp, bottom = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    t("待确认操作"),
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                if (state.approvals.size > 1) {
+                    var confirmAll by remember { mutableStateOf(false) }
+                    TextButton(onClick = { confirmAll = true }, enabled = state.busy == null) {
+                        Text("${t("全部确认")} (${state.approvals.size})")
+                    }
+                    if (confirmAll) {
+                        AlertDialog(
+                            onDismissRequest = { confirmAll = false },
+                            title = { Text(t("确认全部待审批操作？")) },
+                            text = { Text("将依次确认并执行当前 ${state.approvals.size} 项待确认操作（发送邮件或移入已删除）。") },
+                            confirmButton = {
+                                TextButton(onClick = { confirmAll = false; viewModel.approveAll() }) { Text(t("全部确认")) }
+                            },
+                            dismissButton = { TextButton(onClick = { confirmAll = false }) { Text(t("取消")) } }
+                        )
+                    }
+                }
+            }
             Text(
                 "Agent 提交的邮件会先显示在这里；你确认后才会发送或移入已删除。没有待确认操作时保持为空。",
                 style = MaterialTheme.typography.bodySmall,
@@ -364,7 +383,9 @@ fun McpSettingsScreen(
                 Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Column(Modifier.padding(12.dp)) {
                         Text(
-                            if (send) "待发送：${approval.subject ?: "(无主题)"}" else "待移入已删除",
+                            if (send) "待发送：${approval.subject ?: "(无主题)"}"
+                            else if (approval.uids.isNotEmpty()) "待批量移入已删除（${approval.uids.size} 封）"
+                            else "待移入已删除",
                             style = MaterialTheme.typography.bodyLarge
                         )
                         Text(
@@ -388,8 +409,14 @@ fun McpSettingsScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                         } else {
+                            val uidDesc = if (approval.uids.isNotEmpty()) {
+                                val head = approval.uids.take(8).joinToString(", ")
+                                if (approval.uids.size > 8) "UID $head… (共 ${approval.uids.size} 封)" else "UID $head"
+                            } else {
+                                "UID ${approval.uid ?: ""}"
+                            }
                             Text(
-                                "${approval.accountEmail ?: approval.accountLabel ?: ""} · ${approval.folder ?: "INBOX"} · UID ${approval.uid ?: ""}",
+                                "${approval.accountEmail ?: approval.accountLabel ?: ""} · ${approval.folder ?: "INBOX"} · $uidDesc",
                                 style = MaterialTheme.typography.bodySmall
                             )
                         }

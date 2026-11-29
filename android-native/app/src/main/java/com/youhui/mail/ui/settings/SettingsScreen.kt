@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Logout
 import androidx.compose.material.icons.filled.Notifications
@@ -78,6 +79,7 @@ fun SettingsScreen(
     serviceLocator: ServiceLocator,
     onBack: () -> Unit,
     onAddAccount: () -> Unit,
+    onEditAccount: (String) -> Unit,
     onOpenDevices: () -> Unit,
     onOpenAi: () -> Unit,
     onOpenAiSettings: () -> Unit,
@@ -198,6 +200,9 @@ fun SettingsScreen(
                         if (account.id != state.defaultAccountId) {
                             TextButton(onClick = { viewModel.setDefaultAccount(account.id) }) { Text(t("设默认")) }
                         }
+                        IconButton(onClick = { onEditAccount(account.id) }) {
+                            Icon(Icons.Filled.Edit, contentDescription = t("编辑此账户"))
+                        }
                         IconButton(onClick = { pendingDelete = account }) {
                             Icon(Icons.Filled.Delete, contentDescription = t("删除账户"))
                         }
@@ -225,7 +230,7 @@ fun SettingsScreen(
                 )
                 if (ai?.configured == true && ai.dailySummaryEnabled) {
                     Text(
-                        "每日摘要：${ai.dailySummaryTime}（香港时间）",
+                        "每日摘要：${ai.dailySummaryTime} (${ai.dailySummaryTimeZone})",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

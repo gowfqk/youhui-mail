@@ -1,31 +1,54 @@
 package com.youhui.mail.data.repository
 
 import com.youhui.mail.data.remote.YouhuiApi
-import com.youhui.mail.data.remote.dto.ActionReq
-import com.youhui.mail.data.remote.dto.AccountsDto
-import com.youhui.mail.data.remote.dto.FoldersDto
-import com.youhui.mail.data.remote.dto.FolderReadAllDto
-import com.youhui.mail.data.remote.dto.FolderReadAllReq
-import com.youhui.mail.data.remote.dto.MailListDto
-import com.youhui.mail.data.remote.dto.MessageDto
-import com.youhui.mail.data.remote.dto.OkDto
-import com.youhui.mail.data.remote.dto.SendReq
+import com.youhui.mail.data.remote.dto.*
 import okhttp3.ResponseBody
-import retrofit2.Response
 import java.io.File
-import java.io.IOException
 
 /** 邮件列表 / 详情 / 操作 / 附件下载（设计文档 A2 + B3）。 */
 class MailRepository(private val api: YouhuiApi) {
 
-    suspend fun mail(folder: String, accountId: String, page: Int, limit: Int, query: String?): MailListDto =
-        api.mail(folder = folder, accountId = accountId, page = page, limit = limit, q = query?.takeIf { it.isNotBlank() })
+    suspend fun mail(
+        folder: String,
+        accountId: String,
+        page: Int,
+        limit: Int,
+        query: String?,
+        searchScope: String? = null,
+        unreadOnly: Boolean = false,
+        beforeUid: String? = null,
+        beforeDate: Long? = null
+    ): MailListDto = api.mail(
+        folder = folder,
+        accountId = accountId,
+        q = query?.takeIf { it.isNotBlank() },
+        searchScope = searchScope?.takeIf { !query.isNullOrBlank() && it != "all" },
+        unreadOnly = if (unreadOnly) "1" else null,
+        beforeUid = beforeUid?.takeIf { it.isNotBlank() },
+        beforeDate = beforeDate?.takeIf { it > 0L },
+        page = page,
+        limit = limit
+    )
 
     suspend fun message(accountId: String, uid: Long, folder: String): MessageDto =
         api.message(accountId, uid, folder, attachments = "meta")
 
-    suspend fun messageAction(accountId: String, uid: Long, folder: String, action: String): OkDto =
-        api.action(accountId, uid, ActionReq(folder, action))
+    suspend fun messageAction(
+        accountId: String,
+        uid: Long,
+        folder: String,
+        action: String,
+        targetFolder: String? = null
+    ): OkDto = api.action(accountId, uid, ActionReq(folder, action, targetFolder))
+
+    suspend fun batchAction(
+        items: List<BatchActionItem>,
+        action: String,
+        targetFolder: String? = null
+    ): BatchActionDto = api.batchAction(BatchActionReq(items, action, targetFolder))
+
+    suspend fun emptyFolder(folder: String, accountId: String): EmptyFolderDto =
+        api.emptyFolder(EmptyFolderReq(folder = folder, accountId = accountId))
 
     suspend fun markAllRead(folder: String, accountId: String): FolderReadAllDto =
         api.markAllRead(FolderReadAllReq(folder = folder, accountId = accountId))
@@ -34,7 +57,17 @@ class MailRepository(private val api: YouhuiApi) {
 
     suspend fun folders(accountId: String? = null): FoldersDto = api.folders(accountId)
 
+    suspend fun signatures(): Map<String, String> = api.signatures().signatures
+
     suspend fun send(body: SendReq): OkDto = api.send(body)
+
+    suspend fun saveDraft(body: DraftReq): DraftRespDto = api.saveDraft(body)
+
+    suspend fun scheduleEmail(body: ScheduleReq): ScheduleRespDto = api.scheduleEmail(body)
+
+    suspend fun scheduledEmails(): ScheduledListDto = api.scheduledEmails()
+
+    suspend fun cancelScheduled(id: Long): OkDto = api.cancelScheduled(id)
 
     /**
      * 流式下载附件到目标文件（@Streaming + 边写边落盘，避免整块进内存）。

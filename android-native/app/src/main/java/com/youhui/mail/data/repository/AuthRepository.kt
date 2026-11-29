@@ -3,10 +3,14 @@ package com.youhui.mail.data.repository
 import com.youhui.mail.data.local.TokenStore
 import com.youhui.mail.data.remote.YouhuiApi
 import com.youhui.mail.data.remote.dto.MobileLoginReq
+import com.youhui.mail.data.remote.dto.PasswordChangeReq
+import com.youhui.mail.data.remote.dto.RevokeOthersDto
 import com.youhui.mail.data.remote.dto.SessionsDto
 import com.youhui.mail.data.remote.dto.StatusDto
 import com.youhui.mail.data.remote.dto.TokenDto
 import com.youhui.mail.data.remote.dto.OkDto
+import com.youhui.mail.data.remote.dto.OkMessageDto
+import com.youhui.mail.data.remote.dto.UnifiedSessionsDto
 import retrofit2.HttpException
 import java.io.IOException
 
@@ -29,7 +33,14 @@ class AuthRepository(private val api: YouhuiApi, private val tokenStore: TokenSt
 
     suspend fun listSessions(): SessionsDto = api.sessions()
 
+    suspend fun listAllSessions(): UnifiedSessionsDto = api.allSessions()
+
     suspend fun revokeSession(deviceId: String): OkDto = api.revokeSession(deviceId)
+
+    suspend fun revokeOtherSessions(): RevokeOthersDto = api.revokeOtherSessions()
+
+    suspend fun changePassword(currentPassword: String, newPassword: String, revokeOthers: Boolean): OkMessageDto =
+        api.changePassword(PasswordChangeReq(currentPassword, newPassword, revokeOthers))
 
     suspend fun logout(): OkDto {
         // 登出 = 吊销本设备的全部移动端会话（push_devices 随外键级联清理），再清除本地令牌

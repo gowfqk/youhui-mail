@@ -149,6 +149,29 @@ class McpViewModel(private val locator: ServiceLocator) : ViewModel() {
         }
     }
 
+    fun approveAll() {
+        val list = _state.value.approvals
+        if (list.isEmpty()) return
+        _state.value = _state.value.copy(busy = "正在批量确认 ${list.size} 项操作…", error = null, info = null)
+        viewModelScope.launch {
+            var ok = 0
+            var fail = 0
+            for (item in list) {
+                try {
+                    locator.api().approveMcp(item.id, jsonBody)
+                    ok++
+                } catch (_: Exception) {
+                    fail++
+                }
+            }
+            _state.value = _state.value.copy(
+                busy = null,
+                info = if (fail == 0) "已全部确认 $ok 项操作。" else "已确认 $ok 项，$fail 项失败。"
+            )
+            refreshApprovals()
+        }
+    }
+
     fun deny(id: String) {
         _state.value = _state.value.copy(busy = "正在拒绝…", error = null, info = null)
         viewModelScope.launch {

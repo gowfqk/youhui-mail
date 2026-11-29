@@ -61,6 +61,28 @@ class TokenStore(context: Context) {
         get() = prefs.getString(KEY_DEVICE_LABEL, null) ?: android.os.Build.MODEL.ifBlank { "Android 设备" }
         set(value) = prefs.edit().putString(KEY_DEVICE_LABEL, value).apply()
 
+    var translationTargetLang: String
+        get() = plain.getString(KEY_TRANSLATE_LANG, null) ?: "zh"
+        set(value) = plain.edit().putString(KEY_TRANSLATE_LANG, value).apply()
+
+    var customFoldersExpanded: Boolean
+        get() = plain.getBoolean(KEY_CUSTOM_FOLDERS_EXPANDED, false)
+        set(value) = plain.edit().putBoolean(KEY_CUSTOM_FOLDERS_EXPANDED, value).apply()
+
+    var composeDraftJson: String?
+        get() = prefs.getString(KEY_COMPOSE_DRAFT, null)
+        set(value) {
+            if (value.isNullOrBlank()) prefs.edit().remove(KEY_COMPOSE_DRAFT).apply()
+            else prefs.edit().putString(KEY_COMPOSE_DRAFT, value).apply()
+        }
+
+    var aiChatHistoryJson: String?
+        get() = prefs.getString(KEY_AI_HISTORY, null)
+        set(value) {
+            if (value.isNullOrBlank()) prefs.edit().remove(KEY_AI_HISTORY).apply()
+            else prefs.edit().putString(KEY_AI_HISTORY, value).apply()
+        }
+
     val hasToken: Boolean get() = !token.isNullOrBlank() && tokenExpiresAt > System.currentTimeMillis()
 
     /** 会话有效性状态流：UI 据此驱动登录/主界面路由。 */
@@ -72,7 +94,12 @@ class TokenStore(context: Context) {
     }
 
     fun clearSession() {
-        prefs.edit().remove(KEY_TOKEN).remove(KEY_EXPIRES).apply()
+        prefs.edit()
+            .remove(KEY_TOKEN)
+            .remove(KEY_EXPIRES)
+            .remove(KEY_COMPOSE_DRAFT)
+            .remove(KEY_AI_HISTORY)
+            .apply()
         (sessionState as kotlinx.coroutines.flow.MutableStateFlow<Boolean>).value = false
     }
 
@@ -88,6 +115,10 @@ class TokenStore(context: Context) {
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_LABEL = "device_label"
+        private const val KEY_TRANSLATE_LANG = "translation_target_lang"
+        private const val KEY_CUSTOM_FOLDERS_EXPANDED = "custom_folders_expanded"
+        private const val KEY_COMPOSE_DRAFT = "compose_draft_json"
+        private const val KEY_AI_HISTORY = "ai_chat_history_json"
     }
 }
 

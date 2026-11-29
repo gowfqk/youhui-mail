@@ -22,14 +22,23 @@ class ServiceLocator(context: Context) {
     @Volatile
     private var cachedApi: YouhuiApi? = null
     @Volatile
+    private var cachedClient: okhttp3.OkHttpClient? = null
+    @Volatile
     private var cachedServerUrl: String? = null
+
+    fun httpClient(): okhttp3.OkHttpClient {
+        cachedClient?.let { return it }
+        return synchronized(this) {
+            cachedClient ?: ApiClient.createHttpClient(tokenStore).also { cachedClient = it }
+        }
+    }
 
     fun api(): YouhuiApi {
         val url = tokenStore.serverUrl ?: throw IllegalStateException("尚未配置服务器地址。")
         if (cachedApi == null || cachedServerUrl != url) {
             synchronized(this) {
                 if (cachedApi == null || cachedServerUrl != url) {
-                    cachedApi = ApiClient.create(url, tokenStore)
+                    cachedApi = ApiClient.create(url, tokenStore, httpClient())
                     cachedServerUrl = url
                 }
             }

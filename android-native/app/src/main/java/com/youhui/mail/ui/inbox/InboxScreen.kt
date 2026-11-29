@@ -1,40 +1,54 @@
 package com.youhui.mail.ui.inbox
 
-import com.youhui.mail.util.I18n
-import com.youhui.mail.util.t
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CheckBox
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.MarkEmailRead
-import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.StarOutline
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,13 +59,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ExtendedFloatingActionButton
-import androidx.compose.material3.Icon
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -69,9 +83,11 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.youhui.mail.data.remote.dto.MailItemDto
 import com.youhui.mail.di.ServiceLocator
 import com.youhui.mail.util.Formatters
+import com.youhui.mail.util.I18n
+import com.youhui.mail.util.t
 
-/** 统一收件箱：分页 / 下拉刷新 / 多账户与文件夹筛选 / 搜索 / 已读星标操作。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 统一收件箱：beforeUid 游标分页 / 折叠自定义文件夹 / 多选批量操作 / Trash 防误删确认 / 搜索范围筛选。 */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun InboxScreen(
     serviceLocator: ServiceLocator,
@@ -80,12 +96,19 @@ fun InboxScreen(
     onOpenAi: () -> Unit,
     onSettings: () -> Unit
 ) {
-    val viewModel: InboxViewModel = viewModel(factory = InboxViewModel.Factory(serviceLocator.mailRepository(), serviceLocator.mailCache))
+    val viewModel: InboxViewModel = viewModel(
+        factory = InboxViewModel.Factory(serviceLocator.mailRepository(), serviceLocator.mailCache, serviceLocator.tokenStore)
+    )
     val state by viewModel.state.collectAsState()
     val snackbar = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
     var showMarkAllDialog by remember { mutableStateOf(false) }
-    // 状态筛选只作用于当前已加载列表；翻页仍按服务端游标继续
+    var showEmptyFolderDialog by remember { mutableStateOf(false) }
+    var pendingPermanentDelete by remember { mutableStateOf<MailItemDto?>(null) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var showBatchMoveDialog by remember { mutableStateOf(false) }
+    var batchMoreMenu by remember { mutableStateOf(false) }
+
     val visibleMessages = remember(state.messages, state.listFilter) {
         when (state.listFilter) {
             "unread" -> state.messages.filter { it.unread }
@@ -95,7 +118,6 @@ fun InboxScreen(
         }
     }
 
-    // 滚动到底自动加载下一页
     val nearEnd by remember {
         derivedStateOf {
             val info = listState.layoutInfo
@@ -111,7 +133,6 @@ fun InboxScreen(
             viewModel.clearError()
         }
     }
-
     LaunchedEffect(state.notice) {
         state.notice?.let {
             snackbar.showSnackbar(t(it))
@@ -122,23 +143,75 @@ fun InboxScreen(
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
-            TopAppBar(
-                title = { Text("${t("邮汇 · ")}${state.folders.firstOrNull { it.first == state.folder }?.second ?: state.folder}") },
-                actions = {
-                    IconButton(onClick = { showMarkAllDialog = true }, enabled = state.folder != "Starred") {
-                        Icon(Icons.Filled.MarkEmailRead, contentDescription = t("全部标为已读"))
+            if (state.selectMode) {
+                TopAppBar(
+                    title = { Text(if (I18n.lang == I18n.EN) "${state.selectedKeys.size} selected" else "已选 ${state.selectedKeys.size} 封") },
+                    navigationIcon = {
+                        IconButton(onClick = { viewModel.toggleSelectMode(false) }) {
+                            Icon(Icons.Filled.Close, contentDescription = t("取消"))
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = { viewModel.toggleSelectAll(visibleMessages) }) {
+                            Text(t("全选"))
+                        }
+                        IconButton(
+                            onClick = { viewModel.batchPerform("read") },
+                            enabled = state.selectedKeys.isNotEmpty()
+                        ) { Icon(Icons.Filled.MarkEmailRead, contentDescription = t("已读")) }
+                        IconButton(
+                            onClick = { viewModel.batchPerform("archive") },
+                            enabled = state.selectedKeys.isNotEmpty()
+                        ) { Icon(Icons.Filled.Archive, contentDescription = t("归档")) }
+                        IconButton(
+                            onClick = { showBatchDeleteConfirm = true },
+                            enabled = state.selectedKeys.isNotEmpty()
+                        ) { Icon(Icons.Filled.Delete, contentDescription = t("删除")) }
+                        Box {
+                            IconButton(
+                                onClick = { batchMoreMenu = true },
+                                enabled = state.selectedKeys.isNotEmpty()
+                            ) { Icon(Icons.Filled.MoreVert, contentDescription = t("更多操作")) }
+                            DropdownMenu(expanded = batchMoreMenu, onDismissRequest = { batchMoreMenu = false }) {
+                                DropdownMenuItem(text = { Text(t("标为未读")) }, onClick = { batchMoreMenu = false; viewModel.batchPerform("unread") })
+                                DropdownMenuItem(text = { Text(t("加星标")) }, onClick = { batchMoreMenu = false; viewModel.batchPerform("star") })
+                                DropdownMenuItem(text = { Text(t("标记为垃圾邮件")) }, onClick = { batchMoreMenu = false; viewModel.batchPerform("spam") })
+                                DropdownMenuItem(text = { Text(t("移动到文件夹")) }, onClick = { batchMoreMenu = false; showBatchMoveDialog = true })
+                            }
+                        }
                     }
-                    IconButton(onClick = onOpenAi) {
-                        Icon(Icons.Filled.AutoAwesome, contentDescription = t("AI 助手"))
+                )
+            } else {
+                TopAppBar(
+                    title = {
+                        val label = state.folders.firstOrNull { it.first == state.folder }?.second
+                            ?: folderDisplayName(state.folder)
+                        Text("${t("邮汇 · ")}$label", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    },
+                    actions = {
+                        IconButton(onClick = { viewModel.toggleSelectMode(true) }) {
+                            Icon(Icons.Filled.CheckBox, contentDescription = t("批量选择"))
+                        }
+                        if (state.folder == "Trash" || state.folder == "Spam") {
+                            IconButton(onClick = { showEmptyFolderDialog = true }) {
+                                Icon(Icons.Filled.DeleteSweep, contentDescription = t("清空当前文件夹"))
+                            }
+                        }
+                        IconButton(onClick = { showMarkAllDialog = true }, enabled = state.folder != "Starred") {
+                            Icon(Icons.Filled.DoneAll, contentDescription = t("全部标为已读"))
+                        }
+                        IconButton(onClick = onOpenAi) {
+                            Icon(Icons.Filled.AutoAwesome, contentDescription = t("AI 助手"))
+                        }
+                        IconButton(onClick = onSettings) {
+                            Icon(Icons.Filled.Settings, contentDescription = t("设置"))
+                        }
                     }
-                    IconButton(onClick = onSettings) {
-                        Icon(Icons.Filled.Settings, contentDescription = t("设置"))
-                    }
-                }
-            )
+                )
+            }
         },
         floatingActionButton = {
-            if (!state.loading) {
+            if (!state.loading && !state.selectMode) {
                 ExtendedFloatingActionButton(
                     onClick = onCompose,
                     icon = { Icon(Icons.Filled.Edit, contentDescription = null) },
@@ -150,15 +223,20 @@ fun InboxScreen(
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
             FilterBar(
                 accounts = state.accounts,
-                folders = state.folders,
+                coreFolders = state.coreFolders,
+                customFolders = state.customFolders,
+                customFoldersExpanded = state.customFoldersExpanded,
                 selectedAccount = state.accountId,
                 selectedFolder = state.folder,
                 listFilter = state.listFilter,
                 query = state.query,
+                searchScope = state.searchScope,
                 onAccount = viewModel::setAccount,
                 onFolder = viewModel::setFolder,
+                onToggleCustom = viewModel::toggleCustomFoldersExpanded,
                 onListFilter = viewModel::setListFilter,
-                onQuery = viewModel::setQuery
+                onQuery = viewModel::setQuery,
+                onSearchScope = viewModel::setSearchScope
             )
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (state.fromCache && !state.loading) {
@@ -186,20 +264,34 @@ fun InboxScreen(
                 } else {
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                         items(visibleMessages, key = { Triple(it.accountId, it.folder ?: "", it.uid) }) { item ->
+                            val selected = messageSelectionKey(item, state.folder) in state.selectedKeys
                             val dismissState = rememberSwipeToDismissBoxState(
                                 confirmValueChange = { value ->
+                                    if (state.selectMode) return@rememberSwipeToDismissBoxState false
                                     when (value) {
-                                        SwipeToDismissBoxValue.StartToEnd -> { viewModel.performAction(item, "archive"); true }
-                                        SwipeToDismissBoxValue.EndToStart -> { viewModel.performAction(item, "delete"); true }
+                                        SwipeToDismissBoxValue.StartToEnd -> {
+                                            viewModel.performAction(item, "archive")
+                                            true
+                                        }
+                                        SwipeToDismissBoxValue.EndToStart -> {
+                                            val curFolder = item.folder ?: state.folder
+                                            if (curFolder == "Trash") {
+                                                pendingPermanentDelete = item
+                                                false
+                                            } else {
+                                                viewModel.performAction(item, "delete")
+                                                true
+                                            }
+                                        }
                                         else -> false
                                     }
                                 }
                             )
                             SwipeToDismissBox(
                                 state = dismissState,
-                                enableDismissFromStartToEnd = state.folder == "INBOX",
+                                enableDismissFromStartToEnd = !state.selectMode && state.folder == "INBOX",
+                                enableDismissFromEndToStart = !state.selectMode,
                                 backgroundContent = {
-                                    // 仅在滑动中显示背景图标；Settled 时空白（否则 Delete 图标透出、看起来像可点击但没反应）
                                     when (dismissState.dismissDirection) {
                                         SwipeToDismissBoxValue.StartToEnd -> {
                                             Box(
@@ -223,10 +315,17 @@ fun InboxScreen(
                             ) {
                                 MailRow(
                                     item = item,
+                                    selectMode = state.selectMode,
+                                    selected = selected,
                                     onClick = {
-                                        viewModel.performAction(item, "read")
-                                        onOpenMessage(item.accountId, item.uid, item.folder ?: "INBOX")
+                                        if (state.selectMode) {
+                                            viewModel.toggleItemSelected(item)
+                                        } else {
+                                            viewModel.performAction(item, "read")
+                                            onOpenMessage(item.accountId, item.uid, item.folder ?: state.folder)
+                                        }
                                     },
+                                    onLongClick = { viewModel.toggleItemSelected(item) },
                                     onToggleStar = { viewModel.performAction(item, if (item.flagged) "unstar" else "star") }
                                 )
                             }
@@ -243,36 +342,101 @@ fun InboxScreen(
             }
         }
     }
-if (showMarkAllDialog) {
+
+    if (showMarkAllDialog) {
         AlertDialog(
             onDismissRequest = { showMarkAllDialog = false },
             title = { Text(t("全部标为已读")) },
             text = { Text(t("将当前文件夹的未读邮件全部标为已读？")) },
             confirmButton = {
-                TextButton(onClick = {
-                    showMarkAllDialog = false
-                    viewModel.markAllRead()
-                }) { Text(t("确认")) }
+                TextButton(onClick = { showMarkAllDialog = false; viewModel.markAllRead() }) { Text(t("确认")) }
             },
-            dismissButton = {
-                TextButton(onClick = { showMarkAllDialog = false }) { Text(t("取消")) }
-            }
+            dismissButton = { TextButton(onClick = { showMarkAllDialog = false }) { Text(t("取消")) } }
+        )
+    }
+
+    if (showEmptyFolderDialog) {
+        AlertDialog(
+            onDismissRequest = { showEmptyFolderDialog = false },
+            title = { Text(if (state.folder == "Spam") t("清空垃圾邮件") else t("清空已删除")) },
+            text = { Text(t("此文件夹中的所有邮件将被永久删除，无法恢复。")) },
+            confirmButton = {
+                TextButton(onClick = { showEmptyFolderDialog = false; viewModel.emptyCurrentFolder() }) { Text(t("确认清空")) }
+            },
+            dismissButton = { TextButton(onClick = { showEmptyFolderDialog = false }) { Text(t("取消")) } }
+        )
+    }
+
+    pendingPermanentDelete?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingPermanentDelete = null },
+            title = { Text(t("彻底删除这封邮件？")) },
+            text = { Text(t("此邮件已在“已删除”文件夹中，删除后无法恢复。")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    val target = pendingPermanentDelete
+                    pendingPermanentDelete = null
+                    if (target != null) viewModel.performAction(target, "delete")
+                }) { Text(t("彻底删除")) }
+            },
+            dismissButton = { TextButton(onClick = { pendingPermanentDelete = null }) { Text(t("取消")) } }
+        )
+    }
+
+    if (showBatchDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            title = { Text(t("批量删除")) },
+            text = { Text(if (I18n.lang == I18n.EN) "Delete ${state.selectedKeys.size} selected messages?" else "确认删除已选中的 ${state.selectedKeys.size} 封邮件？") },
+            confirmButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false; viewModel.batchPerform("delete") }) { Text(t("确认")) }
+            },
+            dismissButton = { TextButton(onClick = { showBatchDeleteConfirm = false }) { Text(t("取消")) } }
+        )
+    }
+
+    if (showBatchMoveDialog) {
+        AlertDialog(
+            onDismissRequest = { showBatchMoveDialog = false },
+            title = { Text(t("移动到文件夹")) },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    state.folders.filter { it.first != "Starred" }.forEach { (path, label) ->
+                        DropdownMenuItem(
+                            text = { Text(t(label)) },
+                            leadingIcon = { Icon(Icons.Filled.Folder, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                showBatchMoveDialog = false
+                                viewModel.batchPerform("move", path)
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { showBatchMoveDialog = false }) { Text(t("取消")) } }
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FilterBar(
     accounts: List<Pair<String, String>>,
-    folders: List<Pair<String, String>>,
+    coreFolders: List<Pair<String, String>>,
+    customFolders: List<Pair<String, String>>,
+    customFoldersExpanded: Boolean,
     selectedAccount: String,
     selectedFolder: String,
     listFilter: String,
     query: String,
+    searchScope: String,
     onAccount: (String) -> Unit,
     onFolder: (String) -> Unit,
+    onToggleCustom: () -> Unit,
     onListFilter: (String) -> Unit,
-    onQuery: (String) -> Unit
+    onQuery: (String) -> Unit,
+    onSearchScope: (String) -> Unit
 ) {
     var accountMenu by remember { mutableStateOf(false) }
     Column(Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
@@ -289,43 +453,54 @@ private fun FilterBar(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        // 状态筛选（当前已加载列表）：全部 / 未读 / 验证码 / 含附件
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        Spacer(Modifier.height(6.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             items(
-                listOf(
-                    "all" to t("全部"),
-                    "unread" to t("未读"),
-                    "verification" to t("验证码"),
-                    "attachments" to t("含附件")
-                ),
+                listOf("all" to t("全部"), "unread" to t("未读"), "verification" to t("验证码"), "attachments" to t("含附件")),
                 key = { it.first }
             ) { (key, label) ->
-                FilterChip(
-                    selected = key == listFilter,
-                    onClick = { onListFilter(key) },
-                    label = { Text(label) }
-                )
+                FilterChip(selected = key == listFilter, onClick = { onListFilter(key) }, label = { Text(label) })
             }
         }
-        Spacer(Modifier.height(8.dp))
-        // 文件夹横向标签栏：全部文件夹一眼可见，点击切换
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            items(folders, key = { it.first }) { (path, label) ->
-                FilterChip(
-                    selected = path == selectedFolder,
-                    onClick = { onFolder(path) },
-                    label = { Text(label) }
-                )
+        Spacer(Modifier.height(4.dp))
+        // 系统文件夹 + 可折叠「其他文件夹 (N)」
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            items(coreFolders, key = { it.first }) { (path, label) ->
+                FilterChip(selected = path == selectedFolder, onClick = { onFolder(path) }, label = { Text(t(label)) })
+            }
+            if (customFolders.isNotEmpty()) {
+                item(key = "__custom_toggle") {
+                    FilterChip(
+                        selected = customFoldersExpanded || customFolders.any { it.first == selectedFolder },
+                        onClick = onToggleCustom,
+                        label = { Text("${t("其他文件夹")} (${customFolders.size})") },
+                        trailingIcon = {
+                            Icon(
+                                imageVector = if (customFoldersExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    )
+                }
             }
         }
-        Spacer(Modifier.height(6.dp))
+        if (customFolders.isNotEmpty() && customFoldersExpanded) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+            ) {
+                customFolders.forEach { (path, label) ->
+                    FilterChip(
+                        selected = path == selectedFolder,
+                        onClick = { onFolder(path) },
+                        label = { Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
         OutlinedTextField(
             value = query,
             onValueChange = onQuery,
@@ -333,30 +508,49 @@ private fun FilterBar(
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
+        if (query.isNotBlank()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                listOf("all" to t("全部"), "subject" to t("主题"), "from" to t("发件人")).forEach { (scopeKey, label) ->
+                    FilterChip(selected = searchScope == scopeKey, onClick = { onSearchScope(scopeKey) }, label = { Text(label) })
+                }
+            }
+        }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MailRow(item: MailItemDto, onClick: () -> Unit, onToggleStar: () -> Unit) {
+private fun MailRow(
+    item: MailItemDto,
+    selectMode: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleStar: () -> Unit
+) {
     Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onClick() }
+                .background(if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else androidx.compose.ui.graphics.Color.Transparent)
+                .combinedClickable(onClick = onClick, onLongClick = onLongClick)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 未读圆点（雷鸟风格：主题色小圆点标记未读）
-            Box(
-                Modifier
-                    .width(8.dp)
-                    .height(8.dp)
-                    .background(
-                        if (item.unread) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent,
-                        androidx.compose.foundation.shape.CircleShape
-                    )
-            )
-            Spacer(Modifier.width(8.dp))
+            if (selectMode) {
+                Checkbox(checked = selected, onCheckedChange = { onClick() })
+            } else {
+                Box(
+                    Modifier
+                        .width(8.dp)
+                        .height(8.dp)
+                        .background(
+                            if (item.unread) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent,
+                            androidx.compose.foundation.shape.CircleShape
+                        )
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.Top) {
                     Column(Modifier.weight(1f)) {
@@ -368,7 +562,6 @@ private fun MailRow(item: MailItemDto, onClick: () -> Unit, onToggleStar: () -> 
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    // 日期右置（与发件人同行），友好格式
                     Text(
                         Formatters.friendly(item.date),
                         style = MaterialTheme.typography.labelSmall,
@@ -387,10 +580,7 @@ private fun MailRow(item: MailItemDto, onClick: () -> Unit, onToggleStar: () -> 
                     )
                     if (!item.verificationCode.isNullOrBlank()) {
                         Spacer(Modifier.width(6.dp))
-                        Surface(
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = MaterialTheme.shapes.small
-                        ) {
+                        Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.small) {
                             Text(
                                 "OTP ${item.verificationCode}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -401,13 +591,15 @@ private fun MailRow(item: MailItemDto, onClick: () -> Unit, onToggleStar: () -> 
                     }
                 }
             }
-            IconButton(onClick = onToggleStar) {
-                Icon(
-                    imageVector = if (item.flagged) Icons.Filled.Star else Icons.Outlined.StarOutline,
-                    contentDescription = if (item.flagged) t("取消星标") else t("加星")
-                )
+            if (!selectMode) {
+                IconButton(onClick = onToggleStar) {
+                    Icon(
+                        imageVector = if (item.flagged) Icons.Filled.Star else Icons.Outlined.StarOutline,
+                        contentDescription = if (item.flagged) t("取消星标") else t("加星")
+                    )
+                }
             }
         }
-        androidx.compose.material3.HorizontalDivider()
+        HorizontalDivider()
     }
 }

@@ -1,48 +1,6 @@
 package com.youhui.mail.data.remote
 
-import com.youhui.mail.data.remote.dto.AccountFormReq
-import com.youhui.mail.data.remote.dto.AccountsDto
-import com.youhui.mail.data.remote.dto.ActionReq
-import com.youhui.mail.data.remote.dto.AiChatReplyDto
-import com.youhui.mail.data.remote.dto.AiChatReq
-import com.youhui.mail.data.remote.dto.AiConfigDto
-import com.youhui.mail.data.remote.dto.AiConfigReq
-import com.youhui.mail.data.remote.dto.AiDigestEnvelopeDto
-import com.youhui.mail.data.remote.dto.AiDigestReq
-import com.youhui.mail.data.remote.dto.AiTestDto
-import com.youhui.mail.data.remote.dto.ApiErrorDto
-import com.youhui.mail.data.remote.dto.DefaultAccountReq
-import com.youhui.mail.data.remote.dto.EventsDto
-import com.youhui.mail.data.remote.dto.ExchangeReq
-import com.youhui.mail.data.remote.dto.FoldersDto
-import com.youhui.mail.data.remote.dto.FolderReadAllDto
-import com.youhui.mail.data.remote.dto.FolderReadAllReq
-import com.youhui.mail.data.remote.dto.MailListDto
-import com.youhui.mail.data.remote.dto.McpApproveDto
-import com.youhui.mail.data.remote.dto.McpApprovalsDto
-import com.youhui.mail.data.remote.dto.McpConfigDto
-import com.youhui.mail.data.remote.dto.McpScopeDto
-import com.youhui.mail.data.remote.dto.McpScopeReq
-import com.youhui.mail.data.remote.dto.McpTokenDto
-import com.youhui.mail.data.remote.dto.McpTokenReq
-import com.youhui.mail.data.remote.dto.MessageDto
-import com.youhui.mail.data.remote.dto.MobileLoginReq
-import com.youhui.mail.data.remote.dto.NotificationConfigDto
-import com.youhui.mail.data.remote.dto.NotificationConfigReq
-import com.youhui.mail.data.remote.dto.OauthStartDto
-import com.youhui.mail.data.remote.dto.OkDto
-import com.youhui.mail.data.remote.dto.OkMessageDto
-import com.youhui.mail.data.remote.dto.PresetsDto
-import com.youhui.mail.data.remote.dto.PushDeviceDto
-import com.youhui.mail.data.remote.dto.PushDeviceReq
-import com.youhui.mail.data.remote.dto.SessionsDto
-import com.youhui.mail.data.remote.dto.SendReq
-import com.youhui.mail.data.remote.dto.StatusDto
-import com.youhui.mail.data.remote.dto.TokenDto
-import com.youhui.mail.data.remote.dto.TranslationConfigDto
-import com.youhui.mail.data.remote.dto.TranslationConfigReq
-import com.youhui.mail.data.remote.dto.TranslationReq
-import com.youhui.mail.data.remote.dto.TranslationResultDto
+import com.youhui.mail.data.remote.dto.*
 import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import retrofit2.http.Body
@@ -56,13 +14,13 @@ import retrofit2.http.Query
 import retrofit2.http.Streaming
 import retrofit2.http.Tag
 
-/** 对齐服务端 REST 接口（设计文档 B3；含 Part A 新增端点）。 */
+/** 对齐服务端 REST 接口（设计文档 B3；含 Part A 及功能增强端点）。 */
 interface YouhuiApi {
 
     @GET("api/status")
     suspend fun status(): StatusDto
 
-    // ---- A1 移动端令牌鉴权 ----
+    // ---- A1 移动端令牌与工作台安全鉴权 ----
     @POST("api/mobile/login")
     suspend fun mobileLogin(@Body body: MobileLoginReq): TokenDto
 
@@ -72,19 +30,44 @@ interface YouhuiApi {
     @DELETE("api/mobile/sessions/{deviceId}")
     suspend fun revokeSession(@Path("deviceId") deviceId: String): OkDto
 
-    // ---- 账户 / 文件夹 ----
+    @GET("api/sessions")
+    suspend fun allSessions(): UnifiedSessionsDto
+
+    @DELETE("api/sessions/others")
+    suspend fun revokeOtherSessions(): RevokeOthersDto
+
+    @POST("api/password")
+    suspend fun changePassword(@Body body: PasswordChangeReq): OkMessageDto
+
+    // ---- 账户 / 文件夹 / 签名 ----
     @GET("api/accounts")
     suspend fun accounts(): AccountsDto
+
+    @GET("api/accounts/{id}")
+    suspend fun getAccount(@Path("id") id: String): AccountDetailEnvelopeDto
+
+    @PUT("api/accounts/{id}")
+    suspend fun updateAccount(@Path("id") id: String, @Body body: AccountUpdateReq): AccountSaveDto
 
     @GET("api/folders")
     suspend fun folders(@Query("accountId") accountId: String? = null): FoldersDto
 
-    // ---- 邮件列表 / 详情 / 操作 / 发送 ----
+    @GET("api/preferences/signatures")
+    suspend fun signatures(): SignaturesDto
+
+    @PUT("api/preferences/signatures")
+    suspend fun updateSignatures(@Body body: SignaturesDto): SignaturesDto
+
+    // ---- 邮件列表 / 详情 / 操作 / 发送 / 草稿 / 定时 ----
     @GET("api/mail")
     suspend fun mail(
         @Query("folder") folder: String,
         @Query("accountId") accountId: String = "all",
         @Query("q") q: String? = null,
+        @Query("searchScope") searchScope: String? = null,
+        @Query("unreadOnly") unreadOnly: String? = null,
+        @Query("beforeUid") beforeUid: String? = null,
+        @Query("beforeDate") beforeDate: Long? = null,
         @Query("page") page: Int = 1,
         @Query("limit") limit: Int = 30
     ): MailListDto
@@ -104,12 +87,30 @@ interface YouhuiApi {
         @Body body: ActionReq
     ): OkDto
 
+    @POST("api/messages/batch-action")
+    suspend fun batchAction(@Body body: BatchActionReq): BatchActionDto
+
+    @POST("api/folder/empty")
+    suspend fun emptyFolder(@Body body: EmptyFolderReq): EmptyFolderDto
+
     // 整个文件夹批量标为已读（服务端按 UID 搜索 UNSEEN 后分块 STORE）
     @POST("api/folder/read-all")
     suspend fun markAllRead(@Body body: FolderReadAllReq): FolderReadAllDto
 
     @POST("api/send")
     suspend fun send(@Body body: SendReq): OkDto
+
+    @POST("api/drafts")
+    suspend fun saveDraft(@Body body: DraftReq): DraftRespDto
+
+    @POST("api/schedule")
+    suspend fun scheduleEmail(@Body body: ScheduleReq): ScheduleRespDto
+
+    @GET("api/scheduled")
+    suspend fun scheduledEmails(): ScheduledListDto
+
+    @DELETE("api/scheduled/{id}")
+    suspend fun cancelScheduled(@Path("id") id: Long): OkDto
 
     // ---- A2 附件流式下载 ----
     @Streaming

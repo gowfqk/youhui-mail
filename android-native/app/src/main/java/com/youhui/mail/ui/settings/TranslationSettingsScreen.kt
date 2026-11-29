@@ -59,7 +59,15 @@ private val providerLabels = mapOf(
     "azure" to "Azure Translator"
 )
 
-/** 邮件翻译设置：目标语言固定为简体中文，凭据加密保存且不回显。 */
+private val targetLanguages = listOf(
+    "zh" to "简体中文",
+    "zh-TW" to "繁體中文",
+    "en" to "English",
+    "ja" to "日本語",
+    "ko" to "한국어"
+)
+
+/** 邮件翻译设置：支持配置服务商、凭据与默认翻译目标语言。 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TranslationSettingsScreen(
@@ -72,6 +80,7 @@ fun TranslationSettingsScreen(
 
     val config = state.config
     var provider by remember(config?.provider) { mutableStateOf(config?.provider ?: "niutrans") }
+    var defaultLang by remember { mutableStateOf(serviceLocator.tokenStore.translationTargetLang) }
     var niutransAppId by remember { mutableStateOf("") }
     var niutransApiKey by remember { mutableStateOf("") }
     var googleApiKey by remember { mutableStateOf("") }
@@ -132,10 +141,27 @@ fun TranslationSettingsScreen(
                     }
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "只调用当前选中的服务商；目标语言固定为简体中文。留空凭据表示保留已保存的值。",
+                        "只调用当前选中的服务商；留空凭据表示保留已保存的值。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Spacer(Modifier.height(8.dp))
+                    Text(t("默认目标语言"), style = MaterialTheme.typography.labelLarge)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        targetLanguages.forEach { (code, label) ->
+                            FilterChip(
+                                selected = defaultLang == code,
+                                onClick = {
+                                    defaultLang = code
+                                    serviceLocator.tokenStore.translationTargetLang = code
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(10.dp))
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

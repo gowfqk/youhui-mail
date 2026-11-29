@@ -33,7 +33,8 @@ object Routes {
     const val COMPOSE = "compose"
     const val DEVICES = "devices"
     const val SETTINGS = "settings"
-    const val ACCOUNT_EDIT = "account-edit"
+    const val ACCOUNT_EDIT = "account-edit?accountId={accountId}"
+    fun accountEdit(accountId: String? = null) = if (accountId.isNullOrBlank()) "account-edit?accountId=" else "account-edit?accountId=${android.net.Uri.encode(accountId)}"
     const val AI_SETTINGS = "ai-settings"
     const val TRANSLATION_SETTINGS = "translation-settings"
     const val MCP = "mcp"
@@ -120,7 +121,8 @@ fun YouhuiNavHost(
             SettingsScreen(
                 serviceLocator = serviceLocator,
                 onBack = { navController.popBackStack() },
-                onAddAccount = { navController.navigate(Routes.ACCOUNT_EDIT) },
+                onAddAccount = { navController.navigate(Routes.accountEdit()) },
+                onEditAccount = { id -> navController.navigate(Routes.accountEdit(id)) },
                 onOpenDevices = { navController.navigate(Routes.DEVICES) },
                 onOpenAi = { navController.navigate(Routes.aiChat()) },
                 onOpenAiSettings = { navController.navigate(Routes.AI_SETTINGS) },
@@ -131,9 +133,16 @@ fun YouhuiNavHost(
                 }
             )
         }
-        composable(Routes.ACCOUNT_EDIT) {
+        composable(
+            Routes.ACCOUNT_EDIT,
+            arguments = listOf(
+                navArgument("accountId") { type = NavType.StringType; nullable = true; defaultValue = "" }
+            )
+        ) { entry ->
+            val accountId = entry.arguments?.getString("accountId")?.takeIf { it.isNotBlank() }
             AccountEditScreen(
                 serviceLocator = serviceLocator,
+                accountId = accountId,
                 onBack = { navController.popBackStack() },
                 onSaved = { navController.popBackStack() }
             )
@@ -196,8 +205,8 @@ fun YouhuiNavHost(
                 uid = uid,
                 folder = folder,
                 onBack = { navController.popBackStack() },
-                onReply = { message ->
-                    DraftStore.set(ReplyDraft.fromMessage(message, defaultAccount = null))
+                onOpenCompose = { draft ->
+                    DraftStore.set(draft)
                     navController.navigate(Routes.COMPOSE)
                 },
                 onAi = { intent ->

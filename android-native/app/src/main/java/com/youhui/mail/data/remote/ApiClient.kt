@@ -10,20 +10,21 @@ import retrofit2.converter.kotlinx.serialization.asConverterFactory
 /** Retrofit/OkHttp 组装：JSON 容错解析 + Bearer 注入 + 401 处理。 */
 object ApiClient {
 
-    fun create(serverUrl: String, tokenStore: TokenStore): YouhuiApi {
+    fun createHttpClient(tokenStore: TokenStore): OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+        .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+        .addInterceptor(TimeoutInterceptor())
+        .addInterceptor(AuthInterceptor(tokenStore))
+        .authenticator(TokenAuthenticator(tokenStore))
+        .build()
+
+    fun create(serverUrl: String, tokenStore: TokenStore, client: OkHttpClient = createHttpClient(tokenStore)): YouhuiApi {
         val json = Json {
             ignoreUnknownKeys = true
             coerceInputValues = true
             explicitNulls = false
         }
-        val client = OkHttpClient.Builder()
-            .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
-            .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
-            .addInterceptor(TimeoutInterceptor())
-            .addInterceptor(AuthInterceptor(tokenStore))
-            .authenticator(TokenAuthenticator(tokenStore))
-            .build()
         return Retrofit.Builder()
             .baseUrl("$serverUrl/")
             .client(client)

@@ -10,12 +10,22 @@ import com.youhui.mail.data.remote.dto.AiDigestReq
 import com.youhui.mail.data.remote.dto.AiEmailContextDto
 import com.youhui.mail.data.remote.dto.AiMessageDto
 import com.youhui.mail.data.remote.dto.MessageDto
+import com.youhui.mail.data.remote.dto.StoredAiMessageDto
 import com.youhui.mail.data.remote.readableMessage
 import com.youhui.mail.di.ServiceLocator
+import com.youhui.mail.ui.compose.DraftStore
 import com.youhui.mail.util.Formatters
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
 
 data class AiChatMessage(
     val role: String,                 // user / assistant
@@ -36,10 +46,10 @@ data class AiChatUiState(
     val messages: List<AiChatMessage> = emptyList(),
     val busy: Boolean = false,
     val busyLabel: String = "",
-    val notice: String? = null          // 一次性提示（Snackbar）
+    val notice: String? = null
 )
 
-/** AI 助手：对话、摘要与「解释 / 起草回复」快捷意图（对齐网页工作台 AI 面板）。 */
+/** AI 助手：SSE 流式对话、本地历史持久化、摘要与「解释 / 起草回复」。 */
 class AiChatViewModel(
     private val locator: ServiceLocator,
     private val seedAccountId: String? = null,
@@ -48,7 +58,8 @@ class AiChatViewModel(
     private val seedIntent: String = "chat"
 ) : ViewModel() {
 
-    private val _state = MutableStateFlow(AiChatUiState())
+    private val json = Json { ignoreUnknownKeys = true }
+    private val _state = MutableStateFlow(AiChatUiState(messages = loadPersisted()))
     val state: StateFlow<AiChatUiState> = _state
 
     private var seedStarted = false
@@ -56,6 +67,24 @@ class AiChatViewModel(
 
     init {
         refreshConfig()
+    }
+
+    private fun loadPersisted(): List<AiChatMessage> {
+        val raw = locator.tokenStore.aiChatHistoryJson ?: return emptyList()
+        val list = runCatching {
+            json.decodeFromString(ListSerializer(StoredAiMessageDto.serializer()), raw)
+        }.getOrNull() ?: return emptyList()
+        return list.filter { !it.error && (it.role == "user" || it.role == "assistant") }
+            .takeLast(40)
+            .map { AiChatMessage(role = it.role, content = it.content) }
+    }
+
+    private fun persistMessages() {
+        val clean = _state.value.messages
+            .filter { !it.error && (it.role == "user" || it.role == "assistant") && it.content.isNotBlank() }
+            .takeLast(40)
+            .map { StoredAiMessageDto(it.role, it.content, false) }
+        locator.tokenStore.aiChatHistoryJson = if (clean.isEmpty()) null else json.encodeToString(ListSerializer(StoredAiMessageDto.serializer()), clean)
     }
 
     /** 每次回到 AI 页都刷新配置（从「模型设置」返回后立即生效）。 */
@@ -132,12 +161,13 @@ class AiChatViewModel(
             val mail = address.address.orEmpty()
             if (name != null) "$name <$mail>" else mail
         }
+        val bodyPlain = DraftStore.extractPlainBody(detail)
         return AiEmailContextDto(
             accountEmail = accountEmail,
             subject = detail.subject ?: "(无主题)",
             from = from,
             date = Formatters.dateLong(detail.date),
-            text = (detail.text ?: "").take(12_000)
+            text = bodyPlain.take(12_000)
         )
     }
 
@@ -148,21 +178,66 @@ class AiChatViewModel(
             _state.value = _state.value.copy(notice = "请先配置模型 API。")
             return
         }
+        val history = _state.value.messages
+            .filter { !it.error && (it.role == "user" || it.role == "assistant") }
+            .takeLast(14)
+            .map { AiMessageDto(it.role, it.content) }
+
         push(AiChatMessage("user", text))
-        _state.value = _state.value.copy(busy = true, busyLabel = "正在等待模型回复（通常 5–30 秒）…")
+        val assistantIdx = _state.value.messages.size
+        push(AiChatMessage("assistant", ""))
+        _state.value = _state.value.copy(busy = true, busyLabel = "正在流式接收回复…")
+
         viewModelScope.launch {
             try {
-                val history = _state.value.messages
-                    .filter { !it.error && (it.role == "user" || it.role == "assistant") }
-                    .dropLast(1)   // 去掉刚加入的本轮提问
-                    .takeLast(14)
-                    .map { AiMessageDto(it.role, it.content) }
-                val reply = locator.api().aiChat(
-                    AiChatReq(message = text, history = history, intent = intent, emailContext = context)
-                )
-                push(AiChatMessage("assistant", reply.reply.ifBlank { "模型没有返回内容。" }))
+                val baseUrl = locator.tokenStore.serverUrl?.trimEnd('/') ?: throw IllegalStateException("尚未配置服务器地址")
+                val reqDto = AiChatReq(message = text, history = history, intent = intent, emailContext = context)
+                val bodyStr = json.encodeToString(AiChatReq.serializer(), reqDto)
+                val request = Request.Builder()
+                    .url("$baseUrl/api/ai/chat/stream")
+                    .post(bodyStr.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+
+                var accumulated = ""
+                var streamWorked = false
+                withContext(Dispatchers.IO) {
+                    locator.httpClient().newCall(request).execute().use { response ->
+                        val ctype = response.header("Content-Type").orEmpty()
+                        if (response.isSuccessful && ctype.contains("text/event-stream") && response.body != null) {
+                            streamWorked = true
+                            val reader = response.body!!.charStream().buffered()
+                            while (true) {
+                                val line = reader.readLine() ?: break
+                                if (!line.startsWith("data:")) continue
+                                val raw = line.removePrefix("data:").trim()
+                                if (raw.isBlank()) continue
+                                val obj = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+                                if (obj.has("error")) throw IllegalStateException(obj.optString("error", "模型请求失败。"))
+                                val delta = obj.optString("delta", "")
+                                if (delta.isNotEmpty()) {
+                                    accumulated += delta
+                                    replaceAt(assistantIdx, AiChatMessage("assistant", accumulated))
+                                }
+                                if (obj.optBoolean("done", false)) {
+                                    val finalReply = obj.optString("reply", "")
+                                    if (finalReply.isNotBlank()) accumulated = finalReply
+                                }
+                            }
+                        } else if (!response.isSuccessful) {
+                            val errText = response.body?.string()
+                            val parsedErr = runCatching { JSONObject(errText.orEmpty()).optString("error") }.getOrNull()
+                            throw IllegalStateException(parsedErr?.takeIf { it.isNotBlank() } ?: "模型请求失败（HTTP ${response.code}）。")
+                        }
+                    }
+                }
+                if (!streamWorked) {
+                    val reply = locator.api().aiChat(reqDto)
+                    accumulated = reply.reply
+                }
+                replaceAt(assistantIdx, AiChatMessage("assistant", accumulated.ifBlank { "模型没有返回内容。" }))
+                persistMessages()
             } catch (e: Exception) {
-                push(AiChatMessage("assistant", e.readableMessage(), error = true))
+                replaceAt(assistantIdx, AiChatMessage("assistant", e.readableMessage(), error = true))
             } finally {
                 _state.value = _state.value.copy(busy = false, busyLabel = "")
             }
@@ -180,17 +255,19 @@ class AiChatViewModel(
         _state.value = _state.value.copy(busy = true, busyLabel = "正在读取收件箱并生成摘要（可能需要 30 秒以上）…")
         viewModelScope.launch {
             try {
-                val digest = locator.api().createAiDigest(AiDigestReq(accountId = scope)).digest
+                val envelope = locator.api().createAiDigest(AiDigestReq(accountId = scope))
+                val digest = envelope.digest
                 if (digest == null) {
-                    push(AiChatMessage("assistant", "摘要暂不可用，请稍后重试。", error = true))
+                    push(AiChatMessage("assistant", "摘要生成完成，但未返回内容。", error = true))
                 } else {
                     push(
                         AiChatMessage(
-                            "assistant",
-                            "收件摘要（${digest.day} · ${scopeLabel(scope)} · ${digest.messageCount} 封）\n\n${digest.summary}",
+                            role = "assistant",
+                            content = "收件摘要（${digest.day} · ${scopeLabel(scope)} · ${digest.messageCount} 封）\n\n${digest.summary}",
                             digest = digest
                         )
                     )
+                    persistMessages()
                 }
             } catch (e: Exception) {
                 push(AiChatMessage("assistant", e.readableMessage(), error = true))
@@ -202,21 +279,17 @@ class AiChatViewModel(
 
     private fun loadLatestDigest(scope: String) {
         viewModelScope.launch {
-            val digest = runCatching { locator.api().latestAiDigest(scope) }.getOrNull()?.digest ?: return@launch
-            if (_state.value.messages.any { it.digest?.day == digest.day }) return@launch
-            push(
-                AiChatMessage(
-                    "assistant",
-                    "每日摘要（${digest.day} · ${scopeLabel(scope)}）\n\n${digest.summary}",
-                    digest = digest
-                )
-            )
+            val digest = runCatching { locator.api().latestAiDigest(scope).digest }.getOrNull() ?: return@launch
+            val header = "每日摘要（${digest.day} · ${scopeLabel(scope)}）"
+            if (_state.value.messages.any { it.content.startsWith(header) }) return@launch
+            push(AiChatMessage("assistant", "$header\n\n${digest.summary}", digest = digest))
+            persistMessages()
         }
     }
 
     fun clearConversation() {
         _state.value = _state.value.copy(messages = emptyList())
-        latestDigestLoaded = true
+        locator.tokenStore.aiChatHistoryJson = null
     }
 
     fun consumeNotice() {
@@ -230,15 +303,25 @@ class AiChatViewModel(
     }
 
     private fun push(message: AiChatMessage) {
-        _state.value = _state.value.copy(messages = (_state.value.messages + message).takeLast(80))
+        _state.value = _state.value.copy(messages = (_state.value.messages + message).takeLast(60))
+    }
+
+    private fun replaceAt(index: Int, message: AiChatMessage) {
+        val current = _state.value.messages.toMutableList()
+        if (index in current.indices) {
+            current[index] = message
+            _state.value = _state.value.copy(messages = current)
+        } else {
+            push(message)
+        }
     }
 
     class Factory(
         private val locator: ServiceLocator,
-        private val seedAccountId: String? = null,
-        private val seedUid: Long = 0,
-        private val seedFolder: String = "INBOX",
-        private val seedIntent: String = "chat"
+        private val seedAccountId: String?,
+        private val seedUid: Long,
+        private val seedFolder: String,
+        private val seedIntent: String
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =

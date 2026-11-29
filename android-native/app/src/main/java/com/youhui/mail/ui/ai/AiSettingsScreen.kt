@@ -71,11 +71,25 @@ fun AiSettingsScreen(
     var apiKey by remember { mutableStateOf("") }
     var dailyEnabled by remember(config?.dailySummaryEnabled) { mutableStateOf(config?.dailySummaryEnabled == true) }
     var dailyTime by remember(config?.dailySummaryTime) { mutableStateOf(config?.dailySummaryTime ?: "08:00") }
+    var dailyTimeZone by remember(config?.dailySummaryTimeZone) {
+        mutableStateOf(config?.dailySummaryTimeZone ?: "Asia/Shanghai")
+    }
     var dailyAccountId by remember(config?.dailySummaryAccountId) {
         mutableStateOf(config?.dailySummaryAccountId ?: "all")
     }
     var accountMenu by remember { mutableStateOf(false) }
+    var timeZoneMenu by remember { mutableStateOf(false) }
     var confirmClear by remember { mutableStateOf(false) }
+
+    val timeZoneOptions = listOf(
+        "Asia/Shanghai" to "中国标准时间 (Asia/Shanghai)",
+        "Asia/Hong_Kong" to "香港时间 (Asia/Hong_Kong)",
+        "Asia/Tokyo" to "东京时间 (Asia/Tokyo)",
+        "UTC" to "UTC 协调世界时",
+        "America/New_York" to "美国东部时间 (New York)",
+        "America/Los_Angeles" to "美国太平洋时间 (Los Angeles)",
+        "Europe/London" to "伦敦时间 (London)"
+    )
 
     LaunchedEffect(state.error) {
         state.error?.let { snackbar.showSnackbar(it); viewModel.consumeMessages() }
@@ -91,7 +105,8 @@ fun AiSettingsScreen(
         apiKey = apiKey.trim(),
         dailySummaryEnabled = dailyEnabled,
         dailySummaryTime = dailyTime.trim().ifBlank { "08:00" },
-        dailySummaryAccountId = dailyAccountId
+        dailySummaryAccountId = dailyAccountId,
+        dailySummaryTimeZone = dailyTimeZone
     )
 
     fun accountLabel(): String {
@@ -199,11 +214,27 @@ fun AiSettingsScreen(
                         OutlinedTextField(
                             value = dailyTime,
                             onValueChange = { dailyTime = it.take(5) },
-                            label = { Text(t("生成时间（香港时间）")) },
+                            label = { Text(t("生成时间")) },
                             placeholder = { Text("08:00") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Spacer(Modifier.height(8.dp))
+                        Text(t("摘要时区"), style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.height(4.dp))
+                        Box {
+                            OutlinedButton(onClick = { timeZoneMenu = true }) {
+                                Text(timeZoneOptions.firstOrNull { it.first == dailyTimeZone }?.second ?: dailyTimeZone)
+                            }
+                            DropdownMenu(expanded = timeZoneMenu, onDismissRequest = { timeZoneMenu = false }) {
+                                timeZoneOptions.forEach { (tzId, tzLabel) ->
+                                    DropdownMenuItem(
+                                        text = { Text(tzLabel) },
+                                        onClick = { dailyTimeZone = tzId; timeZoneMenu = false }
+                                    )
+                                }
+                            }
+                        }
                         Spacer(Modifier.height(8.dp))
                         Text("摘要范围", style = MaterialTheme.typography.labelLarge)
                         Spacer(Modifier.height(4.dp))

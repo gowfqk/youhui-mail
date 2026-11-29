@@ -86,6 +86,7 @@ data class MailItemDto(
 data class MailListDto(
     val messages: List<MailItemDto> = emptyList(),
     val total: Int = 0,
+    val hasMore: Boolean = false,
     val page: Int = 1,
     val limit: Int = 30,
     val folder: String? = null,
@@ -127,7 +128,42 @@ data class MessageDto(
 @Serializable
 data class ActionReq(
     val folder: String,
-    val action: String
+    val action: String,
+    val targetFolder: String? = null
+)
+
+@Serializable
+data class BatchActionItem(
+    val accountId: String,
+    val folder: String,
+    val uid: Long
+)
+
+@Serializable
+data class BatchActionReq(
+    val items: List<BatchActionItem>,
+    val action: String,
+    val targetFolder: String? = null
+)
+
+@Serializable
+data class BatchActionDto(
+    val ok: Boolean = true,
+    val updated: Int = 0,
+    val errors: List<Map<String, String>> = emptyList()
+)
+
+@Serializable
+data class EmptyFolderReq(
+    val folder: String,
+    val accountId: String = "all"
+)
+
+@Serializable
+data class EmptyFolderDto(
+    val ok: Boolean = true,
+    val removed: Int = 0,
+    val errors: List<Map<String, String>> = emptyList()
 )
 
 @Serializable
@@ -242,6 +278,79 @@ data class SendAttachmentReq(
     val content: String // base64，≤10 个、合计 ≤18MB（服务端约束）
 )
 
+@Serializable
+data class DraftReq(
+    val accountId: String,
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val text: String = "",
+    val inReplyTo: String? = null,
+    val references: String? = null,
+    val attachments: List<SendAttachmentReq> = emptyList(),
+    val replaceUid: Long? = null
+)
+
+@Serializable
+data class DraftRespDto(
+    val ok: Boolean = true,
+    val message: MailItemDto? = null
+)
+
+@Serializable
+data class ScheduleReq(
+    val accountId: String,
+    val to: String,
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val text: String = "",
+    val inReplyTo: String? = null,
+    val references: String? = null,
+    val attachments: List<SendAttachmentReq> = emptyList(),
+    val scheduledAt: Long
+)
+
+@Serializable
+data class ScheduleRespDto(
+    val ok: Boolean = true,
+    val id: Long = 0,
+    val scheduledAt: Long = 0
+)
+
+@Serializable
+data class ScheduledItemDto(
+    val id: Long = 0,
+    val accountId: String = "",
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val scheduledAt: Long = 0,
+    val sentAt: Long? = null,
+    val attachmentCount: Int = 0,
+    val accountLabel: String? = null,
+    val accountEmail: String? = null
+)
+
+@Serializable
+data class ScheduledListDto(val scheduled: List<ScheduledItemDto> = emptyList())
+
+@Serializable
+data class LocalDraftDto(
+    val accountId: String? = null,
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val text: String = "",
+    val updatedAt: Long = 0
+)
+
+@Serializable
+data class SignaturesDto(val signatures: Map<String, String> = emptyMap())
+
 /** 统一错误响应（对齐服务端 safeError 的 { error } 结构）。 */
 @Serializable
 data class ApiErrorDto(val error: String? = null)
@@ -290,6 +399,69 @@ data class AccountFormReq(
 )
 
 @Serializable
+data class AccountDetailDto(
+    val id: String = "",
+    val label: String? = null,
+    val email: String = "",
+    val provider: String = "custom",
+    val imapHost: String = "",
+    val imapPort: Int = 993,
+    val imapSecure: Boolean = true,
+    val smtpHost: String = "",
+    val smtpPort: Int = 465,
+    val smtpSecure: Boolean = true,
+    val username: String = "",
+    val authType: String = "manual"
+)
+
+@Serializable
+data class AccountDetailEnvelopeDto(val account: AccountDetailDto)
+
+@Serializable
+data class AccountUpdateReq(
+    val label: String? = null,
+    val username: String? = null,
+    val password: String? = null,
+    val provider: String? = null,
+    val imapHost: String? = null,
+    val imapPort: Int? = null,
+    val imapSecure: Boolean? = null,
+    val smtpHost: String? = null,
+    val smtpPort: Int? = null,
+    val smtpSecure: Boolean? = null
+)
+
+@Serializable
+data class AccountSaveDto(
+    val account: AccountSummaryDto? = null,
+    val message: String? = null
+)
+
+@Serializable
+data class PasswordChangeReq(
+    val currentPassword: String,
+    val newPassword: String,
+    val revokeOtherSessions: Boolean = true
+)
+
+@Serializable
+data class UnifiedSessionDto(
+    val current: Boolean = false,
+    val kind: String = "mobile",
+    val deviceId: String? = null,
+    val deviceLabel: String? = null,
+    val createdAt: Long = 0,
+    val lastSeenAt: Long = 0,
+    val expiresAt: Long = 0
+)
+
+@Serializable
+data class UnifiedSessionsDto(val sessions: List<UnifiedSessionDto> = emptyList())
+
+@Serializable
+data class RevokeOthersDto(val ok: Boolean = true, val removed: Int = 0)
+
+@Serializable
 data class OkMessageDto(val ok: Boolean = true, val message: String? = null)
 
 @Serializable
@@ -330,7 +502,7 @@ data class AiConfigDto(
     val dailySummaryEnabled: Boolean = false,
     val dailySummaryTime: String = "08:00",
     val dailySummaryAccountId: String = "all",
-    val timeZone: String = "Asia/Hong_Kong"
+    val dailySummaryTimeZone: String = "Asia/Shanghai"
 )
 
 /** PUT /api/ai/config：apiKey 留空表示保留已保存的 Key。 */
@@ -342,7 +514,15 @@ data class AiConfigReq(
     val apiKey: String = "",
     val dailySummaryEnabled: Boolean = false,
     val dailySummaryTime: String = "08:00",
-    val dailySummaryAccountId: String = "all"
+    val dailySummaryAccountId: String = "all",
+    val dailySummaryTimeZone: String = "Asia/Shanghai"
+)
+
+@Serializable
+data class StoredAiMessageDto(
+    val role: String,
+    val content: String,
+    val error: Boolean = false
 )
 
 @Serializable
@@ -452,6 +632,7 @@ data class McpApprovalDto(
     val subject: String? = null,
     val text: String? = null,
     val uid: Long? = null,
+    val uids: List<Long> = emptyList(),
     val folder: String? = null
 )
 
@@ -489,10 +670,11 @@ data class TranslationConfigReq(
 )
 
 @Serializable
-data class TranslationReq(val text: String)
+data class TranslationReq(val text: String, val targetLang: String = "zh")
 
 @Serializable
 data class TranslationResultDto(
     val translation: String = "",
-    val provider: String = ""
+    val provider: String = "",
+    val targetLang: String = "zh"
 )

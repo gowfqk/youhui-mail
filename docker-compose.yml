@@ -22,6 +22,12 @@ services:
       # HOST: 0.0.0.0
       # DATA_DIR: /data
       # APP_BASE_URL: https://mail.example.com
+      # 首次设置令牌：设置后需用 http://主机:3000/?setup_token=该值 打开页面才能创建密码
+      # SETUP_TOKEN: change-me-to-a-random-string
+      # 未经反向代理、直接暴露端口时设为 0，防止伪造 X-Forwarded-For 绕过登录限流
+      # TRUST_PROXY: 1
+      # 设为 1 时禁止邮箱账户连接内网 IMAP/SMTP 主机（使用局域网邮件服务器时保持关闭）
+      # MAIL_HOST_PUBLIC_ONLY: 0
       #
       # ---- 邮箱 OAuth（也可启动后在网页设置中配置）----
       # GOOGLE_CLIENT_ID: your-google-client-id

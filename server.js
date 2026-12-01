@@ -99,49 +99,36 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS idx_mcp_approvals_created_at ON mcp_approvals(created_at);
 `);
+// 守卫式迁移：表中缺少的列才 ALTER TABLE 补齐，兼容旧库
+function addMissingColumns(table, columns) {
+  const existing = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((item) => item.name));
+  for (const [column, definition] of Object.entries(columns)) {
+    if (!existing.has(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+}
 // WxPusher has its own retry lifecycle; do not repurpose legacy webhook fields.
-for (const [column, definition] of Object.entries({
+addMissingColumns('notification_events', {
   wxpusher_pending: 'INTEGER NOT NULL DEFAULT 0', wxpusher_attempts: 'INTEGER NOT NULL DEFAULT 0',
   wxpusher_next_attempt_at: 'INTEGER NOT NULL DEFAULT 0', wxpusher_delivered_at: 'INTEGER', wxpusher_abandoned: 'INTEGER NOT NULL DEFAULT 0'
-})) {
-  if (!db.prepare('PRAGMA table_info(notification_events)').all().some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE notification_events ADD COLUMN ${column} ${definition}`);
-  }
-}
-for (const [column, definition] of Object.entries({
+});
+addMissingColumns('notification_events', {
   fcm_pending: 'INTEGER NOT NULL DEFAULT 0', fcm_attempts: 'INTEGER NOT NULL DEFAULT 0',
   fcm_next_attempt_at: 'INTEGER NOT NULL DEFAULT 0', fcm_delivered_at: 'INTEGER', fcm_abandoned: 'INTEGER NOT NULL DEFAULT 0'
-})) {
-  if (!db.prepare('PRAGMA table_info(notification_events)').all().some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE notification_events ADD COLUMN ${column} ${definition}`);
-  }
-}
+});
 // 移动端会话：kind 区分 web/mobile，device_* 记录设备信息（守卫式迁移，向后兼容）
-for (const [column, definition] of Object.entries({
+addMissingColumns('sessions', {
   kind: "TEXT NOT NULL DEFAULT 'web'", device_id: 'TEXT', device_label: 'TEXT',
   created_at: 'INTEGER NOT NULL DEFAULT 0', last_seen_at: 'INTEGER NOT NULL DEFAULT 0'
-})) {
-  if (!db.prepare('PRAGMA table_info(sessions)').all().some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE sessions ADD COLUMN ${column} ${definition}`);
-  }
-}
+});
 // 第三方登录 mobile 流：redirect_uri（回环/私有 scheme）、PKCE challenge 与 device_state（明文，仅用于回传校验，非秘密）
-for (const [column, definition] of Object.entries({
+addMissingColumns('identity_oauth_states', {
   redirect_uri: 'TEXT', code_challenge: 'TEXT', device_state: 'TEXT'
-})) {
-  if (!db.prepare('PRAGMA table_info(identity_oauth_states)').all().some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE identity_oauth_states ADD COLUMN ${column} ${definition}`);
-  }
-}
+});
 // 定时发送补充列（守卫式迁移，兼容旧库）：密送、回复线程头、加密附件
-for (const [column, definition] of Object.entries({
+addMissingColumns('scheduled_emails', {
   bcc: "TEXT DEFAULT ''", in_reply_to: "TEXT DEFAULT ''",
   references_header: "TEXT DEFAULT ''", attachments_encrypted: "TEXT DEFAULT ''"
-})) {
-  if (!db.prepare('PRAGMA table_info(scheduled_emails)').all().some((item) => item.name === column)) {
-    db.exec(`ALTER TABLE scheduled_emails ADD COLUMN ${column} ${definition}`);
-  }
-}
+});
 // 通知事件表的部分索引：必须在守卫迁移补列之后统一创建——
 // 全新库的主 schema 里 wxpusher/fcm 列尚未通过 ALTER TABLE 补齐，提前引用会导致启动失败
 db.exec(`
@@ -180,7 +167,9 @@ db.prepare('DELETE FROM notification_events WHERE created_at < ?').run(Date.now(
 
 const app = express();
 app.disable('x-powered-by');
-app.set('trust proxy', 1);
+// 默认信任一层反向代理（兼容既有部署）；直接暴露端口时设 TRUST_PROXY=0，防止伪造 X-Forwarded-For
+const trustProxy = String(process.env.TRUST_PROXY ?? '1').trim();
+app.set('trust proxy', /^\d+$/.test(trustProxy) ? Number(trustProxy) : trustProxy === 'true' ? true : trustProxy === 'false' ? false : trustProxy);
 let restoreInProgress = false;
 app.use((req, res, next) => {
   const securityHeaders = securityHeadersForPath(req.path);
@@ -191,11 +180,15 @@ app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', securityHeaders.contentSecurityPolicy);
   next();
 });
-app.use((req, res, next) => {
+app.use('/api', (req, res, next) => {
   if (restoreInProgress) return res.status(503).json({ error: '备份恢复正在应用，请稍后重新登录。' });
   next();
 });
-app.use(express.json({ limit: '28mb' }));
+// 只有带附件的写信接口需要大请求体，其余接口（含未登录的 /api/login、/api/setup）限制为 1mb
+const largeJsonPaths = new Set(['/api/send', '/api/drafts', '/api/schedule']);
+const largeJson = express.json({ limit: '28mb' });
+const smallJson = express.json({ limit: '1mb' });
+app.use((req, res, next) => (largeJsonPaths.has(req.path) ? largeJson : smallJson)(req, res, next));
 app.use(express.static(path.join(__dirname, 'public'), {
   index: false,
   // 带 12 位内容摘要的文件名视为版本化资源，可长期缓存；源文件与 index.html 用 no-cache，发版即刻生效
@@ -279,7 +272,15 @@ function auth(req, res, next) {
   next();
 }
 function originGuard(req, res, next) {
-  const origin = req.get('origin');
+  let origin = req.get('origin');
+  if (!origin) {
+    // 缺少 Origin 时退回校验 Referer；带会话 Cookie 且两者都缺失则拒绝。Bearer（移动端）不受影响
+    const usesCookie = !/^Bearer\s/i.test(String(req.get('authorization') || '')) && cookieValue(req, 'youhui_session');
+    const referer = req.get('referer');
+    if (referer) {
+      try { origin = new URL(referer).origin; } catch { return res.status(403).json({ error: '请求来源无效。' }); }
+    } else if (usesCookie) return res.status(403).json({ error: '请求来源校验失败。' });
+  }
   if (origin) {
     try {
       const sourceOrigin = new URL(origin).origin;
@@ -298,18 +299,28 @@ app.use('/api', (req, res, next) => {
 });
 
 // 旧格式口令（N=16384）在登录成功后透明升级到当前成本参数
-function rehashPasswordIfLegacy(encoded, password) {
+async function rehashPasswordIfLegacy(encoded, password) {
   if (!passwordNeedsRehash(encoded)) return;
-  try { db.prepare('UPDATE app_config SET password_hash = ? WHERE id = 1').run(hashPassword(password)); } catch {}
+  try { db.prepare('UPDATE app_config SET password_hash = ? WHERE id = 1').run(await hashPassword(password)); } catch {}
 }
 const loginAttempts = new Map();
+const LOGIN_WINDOW_MS = 15 * 60_000;
+// 全局上限与来源 IP 无关，即使 X-Forwarded-For 被伪造也能限制总尝试次数和 scrypt 计算量
+const globalLoginAttempts = { count: 0, since: Date.now() };
 function attemptAllowed(req) {
+  const now = Date.now();
+  if (now - globalLoginAttempts.since > LOGIN_WINDOW_MS) { globalLoginAttempts.count = 0; globalLoginAttempts.since = now; }
+  if (globalLoginAttempts.count >= 100) return false;
   const key = req.ip || 'unknown';
-  const entry = loginAttempts.get(key) || { count: 0, since: Date.now() };
-  if (Date.now() - entry.since > 15 * 60_000) { entry.count = 0; entry.since = Date.now(); }
+  const entry = loginAttempts.get(key) || { count: 0, since: now };
+  if (now - entry.since > LOGIN_WINDOW_MS) { entry.count = 0; entry.since = now; }
   if (entry.count >= 8) return false;
-  entry.count += 1; loginAttempts.set(key, entry); return true;
+  entry.count += 1; globalLoginAttempts.count += 1; loginAttempts.set(key, entry); return true;
 }
+setInterval(() => {
+  const cutoff = Date.now() - LOGIN_WINDOW_MS;
+  for (const [key, entry] of loginAttempts) if (entry.since < cutoff) loginAttempts.delete(key);
+}, 5 * 60_000).unref();
 
 const presets = {
   google: { imapHost: 'imap.gmail.com', imapPort: 993, imapSecure: true, smtpHost: 'smtp.gmail.com', smtpPort: 465, smtpSecure: true },
@@ -681,7 +692,17 @@ function safeError(error) {
   return text.slice(0, 240);
 }
 
+// 设 MAIL_HOST_PUBLIC_ONLY=1 时，手动配置的 IMAP/SMTP 主机必须只解析到公网地址，防止借邮箱测试探测内网端口。
+// 默认关闭：自托管场景常连接局域网内的邮件服务器。
+async function assertMailHostsAllowed(account) {
+  if (!/^(1|true)$/i.test(String(process.env.MAIL_HOST_PUBLIC_ONLY || ''))) return;
+  for (const host of [account.imap_host, account.smtp_host]) {
+    try { await validatedAddresses(host); }
+    catch { throw new Error(`邮件服务器 ${host} 不是公网地址，当前部署已禁止连接内网主机。`); }
+  }
+}
 async function verifyAccount(account) {
+  await assertMailHostsAllowed(account);
   return withFreshAccount(account, async (fresh) => {
     const imap = makeImap(fresh);
     try {
@@ -1063,25 +1084,36 @@ app.put('/api/oauth/config', auth, (req, res) => {
     res.json(publicOAuthConfigStatus(req));
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
-app.post('/api/setup', (req, res) => {
+app.post('/api/setup', async (req, res) => {
   if (db.prepare('SELECT id FROM app_config WHERE id = 1').get()) return res.status(409).json({ error: '首次设置已完成，请解锁。' });
+  // 设置了 SETUP_TOKEN 时，首次设置必须携带该令牌（用 /?setup_token=... 打开页面），防止他人抢先设置
+  const setupToken = String(process.env.SETUP_TOKEN || '');
+  if (setupToken) {
+    const given = hash(String(req.body?.setupToken || ''));
+    if (!crypto.timingSafeEqual(Buffer.from(given), Buffer.from(hash(setupToken)))) {
+      return res.status(403).json({ error: '首次设置令牌无效，请使用包含 setup_token 的地址打开页面。' });
+    }
+  }
   const password = String(req.body?.password || '');
   if (password.length < 12) return res.status(400).json({ error: '为保护邮箱，请设置至少 12 位的工作台密码。' });
-  db.prepare('INSERT INTO app_config (id,password_hash) VALUES (1,?)').run(hashPassword(password));
+  const passwordHash = await hashPassword(password);
+  // 哈希为异步计算，期间并发的首次设置可能已完成，插入前再确认一次
+  if (db.prepare('SELECT id FROM app_config WHERE id = 1').get()) return res.status(409).json({ error: '首次设置已完成，请解锁。' });
+  db.prepare('INSERT INTO app_config (id,password_hash) VALUES (1,?)').run(passwordHash);
   const token = crypto.randomBytes(32).toString('base64url');
   const expires = Date.now() + 30 * 24 * 60 * 60_000;
   db.prepare('INSERT INTO sessions (token_hash,expires_at) VALUES (?,?)').run(hash(token), expires);
   setSessionCookie(res, req, token);
   res.json({ ok: true });
 });
-app.post('/api/login', (req, res) => {
+app.post('/api/login', async (req, res) => {
   if (!attemptAllowed(req)) return res.status(429).json({ error: '尝试次数过多，请 15 分钟后再试。' });
   const row = db.prepare('SELECT password_hash FROM app_config WHERE id = 1').get();
   if (!row) return res.status(409).json({ error: '请先完成首次设置。' });
   const password = String(req.body?.password || '');
-  if (!verifyPassword(password, row.password_hash)) return res.status(401).json({ error: '密码不正确。' });
+  if (!(await verifyPassword(password, row.password_hash))) return res.status(401).json({ error: '密码不正确。' });
   loginAttempts.delete(req.ip || 'unknown');
-  rehashPasswordIfLegacy(row.password_hash, password);
+  await rehashPasswordIfLegacy(row.password_hash, password);
   const token = crypto.randomBytes(32).toString('base64url');
   db.prepare('INSERT INTO sessions (token_hash,expires_at) VALUES (?,?)').run(hash(token), Date.now() + 30 * 24 * 60 * 60_000);
   setSessionCookie(res, req, token);
@@ -1091,14 +1123,14 @@ app.post('/api/logout', auth, (req, res) => {
   db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(req.sessionHash);
   clearSessionCookie(res, req); clearOAuthFlowCookie(res, req); res.json({ ok: true });
 });
-app.post('/api/password', auth, (req, res) => {
+app.post('/api/password', auth, async (req, res) => {
   const row = db.prepare('SELECT password_hash FROM app_config WHERE id = 1').get();
   if (!row) return res.status(409).json({ error: '请先完成首次设置。' });
   const currentPassword = String(req.body?.currentPassword || '');
   const newPassword = String(req.body?.newPassword || '');
-  if (!verifyPassword(currentPassword, row.password_hash)) return res.status(401).json({ error: '当前工作台密码不正确。' });
+  if (!(await verifyPassword(currentPassword, row.password_hash))) return res.status(401).json({ error: '当前工作台密码不正确。' });
   if (newPassword.length < 12 || newPassword.length > 1024) return res.status(400).json({ error: '新密码须为 12 到 1024 个字符。' });
-  db.prepare('UPDATE app_config SET password_hash = ? WHERE id = 1').run(hashPassword(newPassword));
+  db.prepare('UPDATE app_config SET password_hash = ? WHERE id = 1').run(await hashPassword(newPassword));
   if (req.body?.revokeOtherSessions === true) {
     db.prepare('DELETE FROM sessions WHERE token_hash <> ?').run(req.sessionHash);
   }
@@ -1151,16 +1183,16 @@ function insertMobileSession(deviceId, deviceLabel) {
     VALUES (?,?,?,?,?,?,?)`).run(hash(token), expires, 'mobile', deviceId, deviceLabel, Date.now(), Date.now());
   return { token, expiresAt: expires, session: { deviceId, deviceLabel, kind: 'mobile' } };
 }
-app.post('/api/mobile/login', (req, res) => {
+app.post('/api/mobile/login', async (req, res) => {
   if (!attemptAllowed(req)) return res.status(429).json({ error: '尝试次数过多，请 15 分钟后再试。' });
   const row = db.prepare('SELECT password_hash FROM app_config WHERE id = 1').get();
   if (!row) return res.status(409).json({ error: '请先完成首次设置。' });
   const password = String(req.body?.password || '');
-  if (!verifyPassword(password, row.password_hash)) return res.status(401).json({ error: '密码不正确。' });
+  if (!(await verifyPassword(password, row.password_hash))) return res.status(401).json({ error: '密码不正确。' });
   const deviceId = String(req.body?.deviceId || '').trim();
   if (!mobileDeviceIdPattern.test(deviceId)) return res.status(400).json({ error: '设备标识无效。' });
   loginAttempts.delete(req.ip || 'unknown');
-  rehashPasswordIfLegacy(row.password_hash, password);
+  await rehashPasswordIfLegacy(row.password_hash, password);
   res.json(insertMobileSession(deviceId, cleanDeviceLabel(req.body?.deviceLabel)));
 });
 app.get('/api/mobile/sessions', auth, (req, res) => {
@@ -2324,7 +2356,7 @@ app.get('/api/message/:accountId/:uid/eml', auth, async (req, res) => {
         if (!item?.source) throw new Error('找不到这封邮件，可能已被移走或删除。');
         const filename = `${(item.envelope?.subject || 'message').replace(/[^\w\u4e00-\u9fff]/g, '_').substring(0, 80)}.eml`;
         res.setHeader('Content-Type', 'message/rfc822');
-        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(filename)}"`);
+        res.setHeader('Content-Disposition', `attachment; filename="message.eml"; filename*=UTF-8''${encodeURIComponent(filename)}`);
         res.setHeader('Cache-Control', 'no-store, private');
         res.setHeader('Content-Length', String(item.source.length));
         return res.send(item.source);

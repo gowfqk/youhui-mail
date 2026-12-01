@@ -299,7 +299,7 @@ $('#authForm').addEventListener('submit', async (event) => {
   const setup = state.status?.setupRequired;
   const button = $('#authSubmit'); button.disabled = true; button.textContent = setup ? L('正在创建…') : L('正在解锁…');
   try {
-    await api(setup ? '/api/setup' : '/api/login', { method:'POST', body:JSON.stringify({ password }) });
+    await api(setup ? '/api/setup' : '/api/login', { method:'POST', body:JSON.stringify(setup ? { password, setupToken: new URLSearchParams(location.search).get('setup_token') || '' } : { password }) });
     $('#authPassword').value = ''; state.status = { ...state.status, setupRequired:false, authenticated:true }; await showApp();
   } catch (error) { toast(error.message, true); }
   finally { button.disabled = false; button.textContent = setup ? L('创建并进入') : L('解锁工作台'); }

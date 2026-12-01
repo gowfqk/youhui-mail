@@ -248,14 +248,14 @@ test('Server endpoints: scheduled text/body, signatures, sessions, password chan
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'youhui-srv-ext-'));
   const port = freePort();
   const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', YOUHUI_DATA_DIR: dir },
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', DATA_DIR: dir },
     stdio: ['ignore', 'pipe', 'pipe']
   });
   let cookie = '';
   const apiFetch = async (urlPath, opts = {}) => {
     const res = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
       ...opts,
-      headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}), ...(opts.headers || {}) }
+      headers: { 'Content-Type': 'application/json', Origin: `http://127.0.0.1:${port}`, ...(cookie ? { Cookie: cookie } : {}), ...(opts.headers || {}) }
     });
     const setCookie = res.headers.get('set-cookie');
     if (setCookie) cookie = setCookie.split(';')[0];

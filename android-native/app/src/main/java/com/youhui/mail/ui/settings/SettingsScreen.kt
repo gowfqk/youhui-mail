@@ -469,7 +469,7 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirmLogout = false
-                    viewModel.logout(onDone = onLoggedOut)
+                    viewModel.logout(context, onDone = onLoggedOut)
                 }) { Text(t("退出")) }
             },
             dismissButton = { TextButton(onClick = { confirmLogout = false }) { Text(t("取消")) } }

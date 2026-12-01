@@ -19,14 +19,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.youhui.mail.util.UrlGuards
 import com.youhui.mail.util.t
 
 private const val EXTERNAL_IMG_ATTR = "data-external-src"
 
 // 图片自适应注入：邮件常见固定宽大图（width="600" 等）超出屏宽时按 100% 缩放并保持比例。
 // 纯 CSS 方案，无需并启 JS，不改变现有安全模型。
-private const val IMAGE_FIT_CSS = "<style>img{max-width:100%!important;height:auto!important;" +
+private const val IMAGE_FIT_CSS = "<style>img{max-width:100%!important;height:auto!important;}" +
     "table{max-width:100%!important;}" +
     "video,iframe{max-width:100%!important;}</style>"
 
@@ -36,7 +35,7 @@ private fun hasExternalImages(html: String): Boolean = html.contains("$EXTERNAL_
  * 邮件正文受限 WebView（设计文档 B4，对齐现有 WebView 版严格配置）：
  * - 禁 JS / 禁 file / 禁混合内容 / 系统信任锚
  * - 远程图默认阻止（data-external-src），用户点击"加载外部图片"后回填 src
- * - 链接：同源 https 内处理，其余外跳系统浏览器
+ * - 链接：一律外跳系统浏览器
  */
 @Composable
 fun MailBodyWebView(html: String, text: String, serverUrl: String, modifier: Modifier = Modifier) {
@@ -79,7 +78,7 @@ fun MailBodyWebView(html: String, text: String, serverUrl: String, modifier: Mod
                     // 正文是消毒后 HTML，无需 JS；如需极少交互再评估开启
                     settings.javaScriptEnabled = false
                     settings.allowFileAccess = false
-                    settings.allowContentAccess = true
+                    settings.allowContentAccess = false
                     settings.loadsImagesAutomatically = true
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.mediaPlaybackRequiresUserGesture = true
@@ -94,9 +93,8 @@ fun MailBodyWebView(html: String, text: String, serverUrl: String, modifier: Mod
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                             val uri = request.url
                             val scheme = uri.scheme?.lowercase()
-                            return if ("https".equals(scheme, true) && UrlGuards.isSameOrigin(serverUrl, uri)) {
-                                false // 同源 https 内处理
-                            } else if (scheme == "http" || scheme == "https" || scheme == "mailto") {
+                            // 正文里的链接（含同源）一律交给系统浏览器，正文 WebView 只用于显示邮件
+                            return if (scheme == "http" || scheme == "https" || scheme == "mailto") {
                                 try {
                                     context.startActivity(Intent(Intent.ACTION_VIEW, uri))
                                 } catch (ignored: Exception) { }

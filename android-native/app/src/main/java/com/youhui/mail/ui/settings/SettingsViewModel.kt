@@ -16,6 +16,7 @@ import com.youhui.mail.data.remote.dto.NotificationConfigReq
 import com.youhui.mail.data.repository.AuthRepository
 import com.youhui.mail.data.repository.toUserMessage
 import com.youhui.mail.di.ServiceLocator
+import com.youhui.mail.push.PushClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -171,6 +172,8 @@ class SettingsViewModel(
             try {
                 val body = withContext(Dispatchers.IO) { locator.api().exportBackup() }
                 val dir = File(context.cacheDir, "backup").apply { mkdirs() }
+                // 备份含全量服务器配置：分享是异步的，不能在分享后立即删，改为每次导出前清掉上一次的文件
+                withContext(Dispatchers.IO) { dir.listFiles()?.forEach { it.delete() } }
                 val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
                 val target = File(dir, "youhui-backup-$stamp.yhbackup")
                 withContext(Dispatchers.IO) {
@@ -225,9 +228,11 @@ class SettingsViewModel(
 
     // ---------- 退出 ----------
 
-    fun logout(onDone: () -> Unit) {
+    fun logout(context: Context, onDone: () -> Unit) {
         _state.value = _state.value.copy(busy = "正在退出…")
         viewModelScope.launch {
+            // 先在令牌仍有效时清理推送（取消周期任务、注销设备、删除 FCM token），再吊销会话
+            PushClient.handleLoggedOut(context, locator)
             runCatching { authRepository.logout() }
             runCatching { locator.mailCache.wipeAll() }
             _state.value = _state.value.copy(busy = null)

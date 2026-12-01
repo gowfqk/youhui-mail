@@ -2,7 +2,9 @@ package com.youhui.mail.data.local.cache
 
 import com.youhui.mail.data.remote.dto.MailItemDto
 import com.youhui.mail.data.remote.dto.MessageDto
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 /**
@@ -64,7 +66,7 @@ class MailCacheRepository(private val dao: MailCacheDao) {
         return runCatching { json.decodeFromString(MessageDto.serializer(), payload) }.getOrNull()
     }
 
-    fun wipeAll() = kotlinx.coroutines.runBlocking { dao.wipeAll() }
+    suspend fun wipeAll() = withContext(Dispatchers.IO) { dao.wipeAll() }
 
     companion object {
         fun rowKey(accountId: String, folder: String, uid: Long) = "$accountId|$folder|$uid"

@@ -3,4 +3,8 @@
     <exclude domain="sharedpref" path="youhui_secure_prefs.xml" />
     <exclude domain="sharedpref" path="youhui_prefs.xml" />
     <exclude domain="sharedpref" path="youhui_push.xml" />
+    <!-- 离线邮件缓存（主题/发件人/正文）不进备份 -->
+    <exclude domain="database" path="youhui_mail_cache.db" />
+    <exclude domain="database" path="youhui_mail_cache.db-wal" />
+    <exclude domain="database" path="youhui_mail_cache.db-shm" />
 </full-backup-content>

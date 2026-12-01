@@ -14,6 +14,10 @@ import okhttp3.Route
 class TokenAuthenticator(private val tokenStore: TokenStore) : Authenticator {
     override fun authenticate(route: Route?, response: Response): Request? {
         if (response.code != 401) return null
+        // 未携带令牌的请求（如密码登录）返回 401 只表示密码错误，不是会话失效
+        if (response.request.header("Authorization") == null) return null
+        // 改密码时当前密码错误同样返回 401，会话本身仍有效
+        if (response.request.url.encodedPath.endsWith("/api/password")) return null
         tokenStore.clearSession()
         UnauthorizedBus.emit()
         return null

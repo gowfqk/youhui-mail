@@ -268,7 +268,8 @@ data class SendReq(
     val text: String,
     val inReplyTo: String? = null,
     val references: String? = null,
-    val attachments: List<SendAttachmentReq> = emptyList()
+    val attachments: List<SendAttachmentReq> = emptyList(),
+    val replaceUid: Long? = null
 )
 
 @Serializable
@@ -295,7 +296,10 @@ data class DraftReq(
 @Serializable
 data class DraftRespDto(
     val ok: Boolean = true,
-    val message: MailItemDto? = null
+    val message: String = "",
+    val uid: Long? = null,
+    val folder: String = "",
+    val warning: String = ""
 )
 
 @Serializable
@@ -331,8 +335,14 @@ data class ScheduledItemDto(
     val sentAt: Long? = null,
     val attachmentCount: Int = 0,
     val accountLabel: String? = null,
-    val accountEmail: String? = null
-)
+    val accountEmail: String? = null,
+    val status: String = "pending",
+    val attempts: Int = 0,
+    val lastError: String = ""
+) {
+    // 旧服务端没有 status，仍以 sentAt 判断已发送。
+    val effectiveStatus: String get() = if (sentAt != null) "sent" else status
+}
 
 @Serializable
 data class ScheduledListDto(val scheduled: List<ScheduledItemDto> = emptyList())

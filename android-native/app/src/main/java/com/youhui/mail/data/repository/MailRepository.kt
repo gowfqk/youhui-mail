@@ -72,6 +72,8 @@ class MailRepository(private val api: YouhuiApi) {
 
     suspend fun cancelScheduled(id: Long): OkDto = api.cancelScheduled(id)
 
+    suspend fun retryScheduled(id: Long): OkDto = api.retryScheduled(id)
+
     /**
      * 流式下载附件到目标文件（@Streaming + 边写边落盘，避免整块进内存）。
      * 目标文件建议放 cacheDir 或经 MediaStore 打开的输出流。

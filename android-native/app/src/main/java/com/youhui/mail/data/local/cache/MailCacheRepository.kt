@@ -2,10 +2,27 @@ package com.youhui.mail.data.local.cache
 
 import com.youhui.mail.data.remote.dto.MailItemDto
 import com.youhui.mail.data.remote.dto.MessageDto
+import com.youhui.mail.util.Formatters
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+
+// The server's "all" search includes bodies. Offline search deliberately uses headers only.
+internal fun MailItemDto.matchesCachedHeaders(query: String, scope: String): Boolean {
+    if (query.isBlank()) return true
+    val needle = query.trim()
+    val subjectMatches = subject.orEmpty().contains(needle, ignoreCase = true)
+    fun List<com.youhui.mail.data.remote.dto.AddressDto>.matches() = any {
+        it.name.orEmpty().contains(needle, ignoreCase = true) ||
+            it.address.orEmpty().contains(needle, ignoreCase = true)
+    }
+    return when (scope) {
+        "subject" -> subjectMatches
+        "from" -> from.matches()
+        else -> subjectMatches || from.matches() || to.matches()
+    }
+}
 
 /**
  * 缓存仓库：网络优先、失败回落缓存（列表），详情网络优先、失败回落缓存。
@@ -17,20 +34,37 @@ class MailCacheRepository(private val dao: MailCacheDao) {
 
     // ---------- 列表 ----------
 
-    fun observeFolder(folder: String) = dao.observeFolder(folder)
+    fun observeFolder(folder: String, accountId: String = "all") = dao.observeFolder(folder, accountId)
 
-    suspend fun saveFolder(folder: String, items: List<MailItemDto>) {
-        if (items.isEmpty()) {
-            dao.clearFolder(folder)
-            return
-        }
+    /** Only call for unfiltered first-page snapshots, never for search/unread/pagination. */
+    suspend fun saveFolder(
+        folder: String,
+        accountId: String,
+        items: List<MailItemDto>,
+        failedAccountIds: Set<String> = emptySet()
+    ) {
         val now = System.currentTimeMillis()
-        val entities = items.map { it.toEntity(now) }
-        dao.replaceFolder(folder, entities.maxOf { it.sortKey } + 1, entities)
+        val entities = items.filter {
+            (accountId == "all" || it.accountId == accountId) && it.accountId !in failedAccountIds
+        }.map { it.toEntity(folder, now) }
+        dao.replaceFolder(folder, accountId, failedAccountIds.toList(), entities)
     }
 
-    suspend fun cachedFolder(folder: String): List<MailItemDto> =
-        dao.observeFolder(folder).firstOrNull()?.map { it.toDto() } ?: emptyList()
+    suspend fun clearFolder(folder: String, accountId: String, failedAccountIds: Set<String> = emptySet()) =
+        dao.clearFolder(folder, accountId, failedAccountIds.toList())
+
+    suspend fun cachedFolder(
+        folder: String,
+        accountId: String = "all",
+        query: String = "",
+        searchScope: String = "all",
+        unreadOnly: Boolean = false
+    ): List<MailItemDto> = dao.observeFolder(folder, accountId).firstOrNull().orEmpty()
+        .mapNotNull { it.toDto() }
+        .filter { item ->
+            (folder != "Starred" || item.flagged) && (!unreadOnly || item.unread) &&
+                item.matchesCachedHeaders(query, searchScope)
+        }
 
     suspend fun markRead(accountId: String, uid: Long, folder: String, unread: Boolean) =
         dao.updateRead(accountId, uid, folder, unread)
@@ -70,44 +104,34 @@ class MailCacheRepository(private val dao: MailCacheDao) {
 
     companion object {
         fun rowKey(accountId: String, folder: String, uid: Long) = "$accountId|$folder|$uid"
+    }
 
-        private fun MailItemDto.toEntity(now: Long): CachedMailItem {
-            val dateEpoch = date?.content?.let { raw ->
-                raw.toLongOrNull() ?: runCatching {
-                    java.time.OffsetDateTime.parse(raw).toInstant().toEpochMilli()
-                }.getOrNull()
-            } ?: 0L
-            val fromLine = from.firstOrNull()?.let { address ->
-                address.name?.takeIf { it.isNotBlank() } ?: address.address
-            }.orEmpty()
-            return CachedMailItem(
-                rowKey = rowKey(accountId, folder ?: "INBOX", uid),
-                accountId = accountId,
-                uid = uid,
-                folder = folder ?: "INBOX",
-                sortKey = dateEpoch,
-                dateEpoch = dateEpoch,
-                subject = subject.orEmpty().ifBlank { "(无主题)" },
-                fromNames = fromLine,
-                unread = unread,
-                flagged = flagged,
-                cachedAt = now
-            )
-        }
-
-        private fun CachedMailItem.toDto() = MailItemDto(
+    private fun MailItemDto.toEntity(viewFolder: String, now: Long): CachedMailItem {
+        val dateEpoch = Formatters.toInstant(date)?.toEpochMilli() ?: 0L
+        val actualFolder = folder ?: viewFolder
+        return CachedMailItem(
+            rowKey = kotlinx.serialization.json.JsonArray(listOf(viewFolder, accountId, actualFolder, uid.toString())
+                .map { kotlinx.serialization.json.JsonPrimitive(it) }).toString(),
             accountId = accountId,
             uid = uid,
-            folder = folder,
-            subject = subject,
-            from = listOf(
-                com.youhui.mail.data.remote.dto.AddressDto(name = fromNames.takeIf { it.isNotBlank() }, address = fromNames)
-            ),
-            date = kotlinx.serialization.json.JsonPrimitive(if (dateEpoch > 0) dateEpoch.toString() else null),
+            folder = actualFolder,
+            viewFolder = viewFolder,
+            payload = json.encodeToString(MailItemDto.serializer(), this),
+            sortKey = dateEpoch,
+            dateEpoch = dateEpoch,
+            subject = subject.orEmpty(),
+            fromNames = from.joinToString(" ") { listOfNotNull(it.name, it.address).joinToString(" ") },
             unread = unread,
-            flagged = flagged
+            flagged = flagged,
+            cachedAt = now
         )
     }
+
+    private fun CachedMailItem.toDto(): MailItemDto? = runCatching {
+        json.decodeFromString(MailItemDto.serializer(), payload).copy(
+            accountId = accountId, uid = uid, folder = folder, unread = unread, flagged = flagged
+        )
+    }.getOrNull()
 }
 
 

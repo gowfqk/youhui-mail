@@ -12,24 +12,21 @@ interface MailCacheDao {
 
     // ---------- 列表缓存 ----------
 
-    @Query("SELECT * FROM cached_mail_items WHERE folder = :folder ORDER BY sortKey DESC")
-    fun observeFolder(folder: String): Flow<List<CachedMailItem>>
+    @Query("SELECT * FROM cached_mail_items WHERE viewFolder = :folder AND (:accountId = 'all' OR accountId = :accountId) ORDER BY dateEpoch DESC, uid DESC, accountId, folder")
+    fun observeFolder(folder: String, accountId: String = "all"): Flow<List<CachedMailItem>>
 
-    @Query("SELECT COUNT(*) FROM cached_mail_items WHERE folder = :folder")
-    suspend fun countFolder(folder: String): Int
-
-    /** 替换某文件夹的缓存页（先清后插，事务内完成）。 */
+    /** 仅替换成功账户的无筛选快照；失败账户与其他视图原样保留。 */
     @Transaction
-    suspend fun replaceFolder(folder: String, sortKeyBase: Long, items: List<CachedMailItem>) {
-        clearFolder(folder)
-        if (items.isNotEmpty()) insertItems(items.map { it.copy(folder = folder, sortKey = sortKeyBase - it.uid) })
+    suspend fun replaceFolder(folder: String, accountId: String, failedAccountIds: List<String>, items: List<CachedMailItem>) {
+        clearFolder(folder, accountId, failedAccountIds)
+        if (items.isNotEmpty()) insertItems(items)
     }
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertItems(items: List<CachedMailItem>)
 
-    @Query("DELETE FROM cached_mail_items WHERE folder = :folder")
-    suspend fun clearFolder(folder: String)
+    @Query("DELETE FROM cached_mail_items WHERE viewFolder = :folder AND (:accountId = 'all' OR accountId = :accountId) AND accountId NOT IN (:failedAccountIds)")
+    suspend fun clearFolder(folder: String, accountId: String, failedAccountIds: List<String>)
 
     @Query("DELETE FROM cached_mail_items")
     suspend fun clearAllItems()
@@ -40,7 +37,7 @@ interface MailCacheDao {
     suspend fun updateRead(accountId: String, uid: Long, folder: String, unread: Boolean)
 
     /** 整个文件夹标为已读（accountId 为 all 时覆盖该文件夹内所有账户）。 */
-    @Query("UPDATE cached_mail_items SET unread = 0 WHERE folder = :folder AND (:accountId = 'all' OR accountId = :accountId)")
+    @Query("UPDATE cached_mail_items SET unread = 0 WHERE (:accountId = 'all' OR accountId = :accountId) AND (folder = :folder OR EXISTS (SELECT 1 FROM cached_mail_items AS source WHERE source.viewFolder = :folder AND source.accountId = cached_mail_items.accountId AND source.folder = cached_mail_items.folder AND source.uid = cached_mail_items.uid))")
     suspend fun markFolderRead(folder: String, accountId: String)
 
     @Query("UPDATE cached_mail_items SET flagged = :flagged WHERE accountId = :accountId AND uid = :uid AND folder = :folder")

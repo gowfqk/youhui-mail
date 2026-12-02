@@ -5,15 +5,21 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.youhui.mail.data.local.TokenStore
 import com.youhui.mail.data.local.cache.MailCacheRepository
+import com.youhui.mail.data.local.cache.matchesCachedHeaders
 import com.youhui.mail.data.remote.dto.BatchActionItem
 import com.youhui.mail.data.remote.dto.MailItemDto
 import com.youhui.mail.data.repository.MailRepository
 import com.youhui.mail.data.repository.toUserMessage
 import com.youhui.mail.util.Formatters
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import retrofit2.HttpException
+import kotlin.coroutines.coroutineContext
 
 /** 文件夹本地化显示名（特殊用途优先，其次 name/path 原文）。 */
 fun folderDisplayName(path: String, name: String? = null, specialUse: String? = null): String {
@@ -65,7 +71,9 @@ data class InboxUiState(
     val error: String? = null,
     val notice: String? = null,
     val endReached: Boolean = false,
-    val fromCache: Boolean = false
+    val fromCache: Boolean = false,
+    // Remain visible until a successful retry, unlike transient action snackbars.
+    val syncWarnings: Map<String, String> = emptyMap()
 )
 
 fun messageSelectionKey(item: MailItemDto, fallbackFolder: String): String =
@@ -85,6 +93,34 @@ class InboxViewModel(
     private val pageSize = 30
     private val cursorMap = mutableMapOf<String, Long>()
     private var cursorDate: Long = 0L
+    private var generation = 0L
+    private var refreshJob: Job? = null
+    private var loadMoreJob: Job? = null
+    private var facetsJob: Job? = null
+    private var displayedView: List<String>? = null
+
+    private fun InboxUiState.viewKey() = listOf(folder, accountId, query, searchScope, listFilter)
+
+    private fun isCurrent(requestGeneration: Long, current: InboxUiState): Boolean =
+        generation == requestGeneration && _state.value.viewKey() == current.viewKey()
+
+    private fun syncWarnings(errors: List<Map<String, String>>, accountId: String): Map<String, String> =
+        errors.associate { (it["accountId"]?.takeIf(String::isNotBlank) ?: accountId) to
+            (it["error"]?.takeIf(String::isNotBlank) ?: "同步失败，请重试") }
+
+    private suspend fun cachedView(current: InboxUiState): List<MailItemDto> = try {
+        cache?.cachedFolder(current.folder, current.accountId, current.query, current.searchScope,
+            current.listFilter == "unread").orEmpty()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    private fun mergeMessages(items: List<MailItemDto>): List<MailItemDto> =
+        items.distinctBy { Triple(it.accountId, it.folder, it.uid) }
+            .sortedWith(compareByDescending<MailItemDto> { Formatters.toInstant(it.date)?.toEpochMilli() ?: 0L }
+                .thenByDescending { it.uid }.thenBy { it.accountId }.thenBy { it.folder.orEmpty() })
 
     init {
         refresh()
@@ -92,13 +128,21 @@ class InboxViewModel(
     }
 
     private fun loadFacets() {
-        viewModelScope.launch {
+        facetsJob?.cancel()
+        val accountId = _state.value.accountId
+        facetsJob = viewModelScope.launch {
             try {
                 val accResp = repository.accounts()
                 val accounts = accResp.accounts.map { it.id to (it.label ?: it.email ?: it.id) }
-                val folderRows = runCatching {
-                    repository.folders(if (_state.value.accountId == "all") null else _state.value.accountId).folders
-                }.getOrNull().orEmpty()
+                val folderRows = try {
+                    repository.folders(accountId.takeUnless { it == "all" }).folders
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                coroutineContext.ensureActive()
+                if (_state.value.accountId != accountId) return@launch
                 val coreDefault = listOf(
                     "INBOX" to "收件箱",
                     "Starred" to "已加星标",
@@ -119,6 +163,8 @@ class InboxViewModel(
                     coreFolders = coreDefault,
                     customFolders = custom
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
             }
         }
@@ -145,13 +191,30 @@ class InboxViewModel(
     }
 
     fun refresh() {
+        refreshJob?.cancel()
+        loadMoreJob?.cancel()
+        val requestGeneration = ++generation
+        val current = _state.value
+        val sameView = displayedView == current.viewKey()
+        val previous = if (sameView) current.messages else emptyList()
+        val offlinePrevious = previous.filter {
+            (current.folder != "Starred" || it.flagged) && (current.listFilter != "unread" || it.unread) &&
+                it.matchesCachedHeaders(current.query, current.searchScope)
+        }
+        displayedView = current.viewKey()
         cursorMap.clear()
         cursorDate = 0L
-        _state.value = _state.value.copy(loading = true, page = 1, endReached = false, error = null)
-        viewModelScope.launch {
-            val current = _state.value
-            try {
-                val result = repository.mail(
+        _state.value = current.copy(
+            loading = true, loadingMore = false, page = 1, endReached = false, error = null,
+            messages = previous, total = if (sameView) current.total else 0,
+            fromCache = sameView && current.fromCache,
+            syncWarnings = if (sameView) current.syncWarnings else emptyMap(),
+            selectMode = false, selectedKeys = emptySet()
+        )
+        refreshJob = viewModelScope.launch {
+            // Keep network failure handling separate from cache-write failure handling.
+            val result = try {
+                repository.mail(
                     folder = current.folder,
                     accountId = current.accountId,
                     page = 1,
@@ -160,23 +223,52 @@ class InboxViewModel(
                     searchScope = current.searchScope,
                     unreadOnly = current.listFilter == "unread"
                 )
-                updateCursorFromMessages(result.messages)
-                _state.value = _state.value.copy(
-                    loading = false,
-                    messages = result.messages,
-                    total = result.total,
-                    endReached = !result.hasMore && (result.messages.isEmpty() || result.messages.size >= result.total),
-                    fromCache = false
-                )
-                if (current.query.isBlank() && current.listFilter == "all") {
-                    cache?.saveFolder(current.folder, result.messages)
-                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                val cached = cache?.cachedFolder(_state.value.folder).orEmpty()
-                _state.value = if (cached.isNotEmpty()) {
-                    _state.value.copy(loading = false, messages = cached, total = cached.size, fromCache = true, endReached = true)
-                } else {
-                    _state.value.copy(loading = false, error = e.toUserMessage())
+                coroutineContext.ensureActive()
+                if (!isCurrent(requestGeneration, current)) return@launch
+                // A rejected session must never be disguised as an offline success.
+                val unauthorized = e is HttpException && e.code() == 401
+                val cached = if (unauthorized) emptyList() else cachedView(current)
+                coroutineContext.ensureActive()
+                if (!isCurrent(requestGeneration, current)) return@launch
+                val fallback = if (unauthorized) emptyList() else mergeMessages(offlinePrevious + cached)
+                val warningIds = if (current.accountId != "all") listOf(current.accountId)
+                    else (_state.value.accounts.map { it.first } + fallback.map { it.accountId }).distinct().ifEmpty { listOf("all") }
+                _state.value = _state.value.copy(
+                    loading = false, loadingMore = false, messages = fallback, total = fallback.size,
+                    fromCache = !unauthorized, endReached = true,
+                    syncWarnings = warningIds.associateWith { e.toUserMessage() }
+                )
+                return@launch
+            }
+            coroutineContext.ensureActive()
+            if (!isCurrent(requestGeneration, current)) return@launch
+            val warnings = syncWarnings(result.errors, current.accountId)
+            val failedIds = result.errors.mapNotNull { it["accountId"]?.takeIf(String::isNotBlank) }.toSet()
+            val unknownFailure = result.errors.any { it["accountId"].isNullOrBlank() }
+            val cached = if (warnings.isNotEmpty()) cachedView(current) else emptyList()
+            coroutineContext.ensureActive()
+            if (!isCurrent(requestGeneration, current)) return@launch
+            val retained = (offlinePrevious + cached).filter { unknownFailure || it.accountId in failedIds }
+            val messages = mergeMessages(result.messages.filter { it.accountId !in failedIds } + retained)
+            updateCursorFromMessages(result.messages.filter { it.accountId !in failedIds })
+            _state.value = _state.value.copy(
+                loading = false, messages = messages, total = maxOf(result.total, messages.size),
+                // Retry from page one after a partial failure; do not advance failed-account cursors.
+                endReached = warnings.isNotEmpty() || !result.hasMore,
+                fromCache = retained.isNotEmpty(), syncWarnings = warnings
+            )
+            if (current.query.isBlank() && current.listFilter == "all" && !unknownFailure) {
+                try {
+                    cache?.saveFolder(current.folder, current.accountId, result.messages, failedIds)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (isCurrent(requestGeneration, current)) {
+                        _state.value = _state.value.copy(error = "邮件已同步，但无法更新离线缓存。")
+                    }
                 }
             }
         }
@@ -185,8 +277,11 @@ class InboxViewModel(
     fun loadMore() {
         val current = _state.value
         if (current.loading || current.loadingMore || current.endReached || current.fromCache) return
+        val requestGeneration = generation
+        val beforeUid = beforeUidJson()
+        val beforeDate = if (current.folder == "Starred" && cursorDate > 0L) cursorDate else null
         _state.value = current.copy(loadingMore = true)
-        viewModelScope.launch {
+        loadMoreJob = viewModelScope.launch {
             try {
                 val nextPage = current.page + 1
                 val result = repository.mail(
@@ -197,19 +292,33 @@ class InboxViewModel(
                     query = current.query,
                     searchScope = current.searchScope,
                     unreadOnly = current.listFilter == "unread",
-                    beforeUid = beforeUidJson(),
-                    beforeDate = if (current.folder == "Starred" && cursorDate > 0L) cursorDate else null
+                    beforeUid = beforeUid,
+                    beforeDate = beforeDate
                 )
-                updateCursorFromMessages(result.messages)
-                val merged = (current.messages + result.messages).distinctBy { Triple(it.accountId, it.folder, it.uid) }
+                coroutineContext.ensureActive()
+                if (!isCurrent(requestGeneration, current)) return@launch
+                val warnings = syncWarnings(result.errors, current.accountId)
+                val failedIds = result.errors.mapNotNull { it["accountId"] }.toSet()
+                val successful = result.messages.filter { it.accountId !in failedIds }
+                updateCursorFromMessages(successful)
+                val merged = mergeMessages(_state.value.messages + successful)
                 _state.value = _state.value.copy(
-                    loadingMore = false,
-                    messages = merged,
-                    page = nextPage,
-                    endReached = !result.hasMore && (result.messages.isEmpty() || merged.size >= result.total)
+                    loadingMore = false, messages = merged, total = maxOf(result.total, merged.size),
+                    page = if (warnings.isEmpty()) nextPage else current.page,
+                    endReached = warnings.isNotEmpty() || !result.hasMore,
+                    syncWarnings = current.syncWarnings + warnings
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.value = _state.value.copy(loadingMore = false, error = e.toUserMessage())
+                coroutineContext.ensureActive()
+                if (!isCurrent(requestGeneration, current)) return@launch
+                val warningIds = if (current.accountId != "all") listOf(current.accountId)
+                    else (_state.value.accounts.map { it.first } + current.messages.map { it.accountId }).distinct().ifEmpty { listOf("all") }
+                _state.value = _state.value.copy(
+                    loadingMore = false, endReached = true,
+                    syncWarnings = current.syncWarnings + warningIds.associateWith { e.toUserMessage() }
+                )
             }
         }
     }
@@ -245,15 +354,13 @@ class InboxViewModel(
     fun setSearchScope(scope: String) {
         if (_state.value.searchScope == scope) return
         _state.value = _state.value.copy(searchScope = scope)
-        if (_state.value.query.isNotBlank()) refresh()
+        refresh()
     }
 
     fun setListFilter(filter: String) {
-        val prev = _state.value.listFilter
+        if (_state.value.listFilter == filter) return
         _state.value = _state.value.copy(listFilter = filter)
-        if ((filter == "unread" || prev == "unread") && (_state.value.messages.size >= pageSize || !_state.value.endReached || filter == "unread")) {
-            refresh()
-        }
+        refresh()
     }
 
     fun toggleSelectMode(enabled: Boolean? = null) {
@@ -295,6 +402,8 @@ class InboxViewModel(
                     notice = if (result.errors.isEmpty()) "已批量处理 ${result.updated} 封邮件" else result.errors.joinToString(" · ") { it["error"].orEmpty() }
                 )
                 refresh()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.value = _state.value.copy(error = e.toUserMessage())
             }
@@ -304,16 +413,29 @@ class InboxViewModel(
     fun emptyCurrentFolder() {
         val current = _state.value
         if (current.folder != "Trash" && current.folder != "Spam") return
+        val requestGeneration = generation
         viewModelScope.launch {
             try {
                 val res = repository.emptyFolder(current.folder, current.accountId)
+                val failedIds = res.errors.mapNotNull { it["accountId"]?.takeIf(String::isNotBlank) }.toSet()
+                // Unknown failures cannot identify a safe deletion scope.
+                if (res.ok && res.errors.none { it["accountId"].isNullOrBlank() }) {
+                    cache?.clearFolder(current.folder, current.accountId, failedIds)
+                }
+                if (!isCurrent(requestGeneration, current)) return@launch
                 _state.value = _state.value.copy(
-                    notice = if (res.errors.isEmpty()) "已永久清空 ${res.removed} 封邮件" else res.errors.joinToString(" · ") { it["error"].orEmpty() }
+                    messages = if (res.ok && res.errors.none { it["accountId"].isNullOrBlank() })
+                        _state.value.messages.filter { it.accountId in failedIds } else _state.value.messages,
+                    notice = if (res.ok && res.errors.isEmpty()) "已永久清空 ${res.removed} 封邮件" else null,
+                    syncWarnings = syncWarnings(res.errors, current.accountId).ifEmpty {
+                        if (res.ok) emptyMap() else mapOf(current.accountId to "清空失败，请重试")
+                    }
                 )
-                cache?.saveFolder(current.folder, emptyList())
                 refresh()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _state.value = _state.value.copy(error = e.toUserMessage())
+                if (isCurrent(requestGeneration, current)) _state.value = _state.value.copy(error = e.toUserMessage())
             }
         }
     }
@@ -338,6 +460,8 @@ class InboxViewModel(
                     notice = if (result.updated > 0) "已将邮件全部标为已读" else "当前没有未读邮件"
                 )
                 cache?.markFolderRead(current.folder, current.accountId)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.value = _state.value.copy(error = e.toUserMessage())
             }
@@ -345,23 +469,25 @@ class InboxViewModel(
     }
 
     fun performAction(item: MailItemDto, action: String, targetFolder: String? = null) {
+        val folder = item.folder ?: _state.value.folder
+        val key = messageSelectionKey(item, folder)
         viewModelScope.launch {
             try {
-                repository.messageAction(item.accountId, item.uid, item.folder ?: _state.value.folder, action, targetFolder)
+                repository.messageAction(item.accountId, item.uid, folder, action, targetFolder)
                 val updated = _state.value.messages.map {
                     when {
-                        it.accountId == item.accountId && it.uid == item.uid && action == "star" -> it.copy(flagged = true)
-                        it.accountId == item.accountId && it.uid == item.uid && action == "unstar" -> it.copy(flagged = false)
-                        it.accountId == item.accountId && it.uid == item.uid && action == "read" -> it.copy(unread = false)
-                        it.accountId == item.accountId && it.uid == item.uid && action == "unread" -> it.copy(unread = true)
+                        messageSelectionKey(it, _state.value.folder) == key && action == "star" -> it.copy(flagged = true)
+                        messageSelectionKey(it, _state.value.folder) == key && action == "unstar" -> it.copy(flagged = false)
+                        messageSelectionKey(it, _state.value.folder) == key && action == "read" -> it.copy(unread = false)
+                        messageSelectionKey(it, _state.value.folder) == key && action == "unread" -> it.copy(unread = true)
                         else -> it
                     }
                 }
-                val removed = action in setOf("archive", "delete", "spam", "move")
+                val removed = action in setOf("archive", "delete", "spam", "move") ||
+                    (action == "unstar" && _state.value.folder == "Starred")
                 _state.value = _state.value.copy(
-                    messages = if (removed) updated.filterNot { it.accountId == item.accountId && it.uid == item.uid } else updated
+                    messages = if (removed) updated.filterNot { messageSelectionKey(it, _state.value.folder) == key } else updated
                 )
-                val folder = item.folder ?: _state.value.folder
                 when (action) {
                     "read" -> cache?.markRead(item.accountId, item.uid, folder, false)
                     "unread" -> cache?.markRead(item.accountId, item.uid, folder, true)
@@ -369,6 +495,8 @@ class InboxViewModel(
                     "unstar" -> cache?.markFlagged(item.accountId, item.uid, folder, false)
                     "archive", "delete", "spam", "move" -> cache?.removeItem(item.accountId, item.uid, folder)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _state.value = _state.value.copy(error = e.toUserMessage())
             }

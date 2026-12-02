@@ -79,6 +79,7 @@ fun ComposeScreen(
     var accountMenu by remember { mutableStateOf(false) }
     var showSchedulePicker by remember { mutableStateOf(false) }
     var showScheduledQueue by remember { mutableStateOf(false) }
+    var retryScheduledId by remember { mutableStateOf<Long?>(null) }
 
     LaunchedEffect(Unit) { viewModel.bindDraft(context) }
     LaunchedEffect(state.error) {
@@ -117,13 +118,13 @@ fun ComposeScreen(
                     }
                     IconButton(
                         onClick = { showSchedulePicker = true },
-                        enabled = !state.sending && state.to.isNotBlank() && (state.subject.isNotBlank() || state.text.isNotBlank())
+                        enabled = !state.sending && !state.savingDraft && state.to.isNotBlank() && (state.subject.isNotBlank() || state.text.isNotBlank())
                     ) {
                         Icon(Icons.Filled.Schedule, contentDescription = t("定时发送"))
                     }
                     FilledIconButton(
                         onClick = {
-                            if (!state.sending) {
+                            if (!state.sending && !state.savingDraft) {
                                 scope.launch {
                                     if (viewModel.sendFrom(context)) {
                                         snackbar.showSnackbar(t("邮件已发送。"))
@@ -132,7 +133,7 @@ fun ComposeScreen(
                                 }
                             }
                         },
-                        enabled = !state.sending && state.to.isNotBlank() && (state.subject.isNotBlank() || state.text.isNotBlank())
+                        enabled = !state.sending && !state.savingDraft && state.to.isNotBlank() && (state.subject.isNotBlank() || state.text.isNotBlank())
                     ) {
                         if (state.sending) CircularProgressIndicator(Modifier.width(22.dp).height(22.dp))
                         else Icon(Icons.AutoMirrored.Filled.Send, contentDescription = t("发送"))
@@ -154,7 +155,7 @@ fun ComposeScreen(
             ) {
                 Text(t("发件邮箱"), style = MaterialTheme.typography.labelLarge)
                 Spacer(Modifier.width(12.dp))
-                OutlinedButton(onClick = { accountMenu = true }, enabled = !state.sending, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { accountMenu = true }, enabled = !state.sending && !state.savingDraft, modifier = Modifier.weight(1f)) {
                     Text(
                         state.accounts.firstOrNull { it.id == state.selectedAccountId }?.let { it.label ?: it.email }
                             ?: state.selectedAccountId ?: t("加载中…"),
@@ -180,7 +181,7 @@ fun ComposeScreen(
                 label = { Text(t("收件人")) },
                 placeholder = { Text("a@example.com, b@example.com") },
                 singleLine = true,
-                enabled = !state.sending,
+                enabled = !state.sending && !state.savingDraft,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
             )
             OutlinedTextField(
@@ -188,7 +189,7 @@ fun ComposeScreen(
                 onValueChange = { viewModel.update(cc = it) },
                 label = { Text(t("抄送（可选）")) },
                 singleLine = true,
-                enabled = !state.sending,
+                enabled = !state.sending && !state.savingDraft,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
             )
             OutlinedTextField(
@@ -196,7 +197,7 @@ fun ComposeScreen(
                 onValueChange = { viewModel.update(bcc = it) },
                 label = { Text(t("密送（可选）")) },
                 singleLine = true,
-                enabled = !state.sending,
+                enabled = !state.sending && !state.savingDraft,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
             )
             OutlinedTextField(
@@ -204,7 +205,7 @@ fun ComposeScreen(
                 onValueChange = { viewModel.update(subject = it) },
                 label = { Text(t("主题")) },
                 singleLine = true,
-                enabled = !state.sending,
+                enabled = !state.sending && !state.savingDraft,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
             )
             OutlinedTextField(
@@ -212,7 +213,7 @@ fun ComposeScreen(
                 onValueChange = { viewModel.update(text = it) },
                 label = { Text(t("正文")) },
                 minLines = 8,
-                enabled = !state.sending,
+                enabled = !state.sending && !state.savingDraft,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).height(240.dp)
             )
             Row(
@@ -223,6 +224,7 @@ fun ComposeScreen(
                 Text("${t("附件")}（${state.attachments.size}/10）", style = MaterialTheme.typography.titleSmall)
                 AssistChip(
                     onClick = { filePicker.launch("*/*") },
+                    enabled = !state.sending && !state.savingDraft,
                     label = { Text(t("添加附件")) },
                     leadingIcon = { Icon(Icons.Filled.AttachFile, contentDescription = null, Modifier.width(18.dp)) }
                 )
@@ -233,7 +235,7 @@ fun ComposeScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text("${item.filename} · ${formatSize(item.size)}", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { viewModel.removeAttachment(index) }, enabled = !state.sending) {
+                    IconButton(onClick = { viewModel.removeAttachment(index) }, enabled = !state.sending && !state.savingDraft) {
                         Text(t("移除"), style = MaterialTheme.typography.labelMedium)
                     }
                 }
@@ -317,15 +319,33 @@ fun ComposeScreen(
                     else if (state.scheduledItems.isEmpty()) Text(t("当前没有待发送的定时邮件。"), style = MaterialTheme.typography.bodySmall)
                     else {
                         state.scheduledItems.forEach { item ->
+                            val status = item.effectiveStatus
+                            val actionEnabled = !state.scheduledLoading && item.id !in state.scheduledActionIds
                             Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f)) {
                                     Text(item.subject.ifBlank { t("(无主题)") }, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     Text("${t("收件人：")}${item.to} · ${df.format(Date(item.sentAt ?: item.scheduledAt))}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                if (item.sentAt == null) {
-                                    IconButton(onClick = { viewModel.cancelScheduled(item.id) }) {
-                                        Icon(Icons.Filled.Delete, contentDescription = t("取消定时"))
+                                    Text(t(when (status) {
+                                        "sent" -> "已发送"
+                                        "sending" -> "发送中…"
+                                        "failed" -> "发送失败"
+                                        "pending" -> "等待发送"
+                                        else -> status
+                                    }), style = MaterialTheme.typography.bodySmall)
+                                    if (status == "failed" && item.lastError.isNotBlank()) {
+                                        Text(item.lastError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                                     }
+                                }
+                                if (status == "failed") {
+                                    TextButton(onClick = { retryScheduledId = item.id }, enabled = actionEnabled) {
+                                        Text(t("重试"))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { viewModel.cancelScheduled(item.id) },
+                                    enabled = actionEnabled && status in setOf("pending", "failed")
+                                ) {
+                                    Icon(Icons.Filled.Delete, contentDescription = t("取消定时"))
                                 }
                             }
                             HorizontalDivider()
@@ -334,6 +354,21 @@ fun ComposeScreen(
                 }
             },
             confirmButton = { TextButton(onClick = { showScheduledQueue = false }) { Text(t("关闭")) } }
+        )
+    }
+
+    retryScheduledId?.let { id ->
+        AlertDialog(
+            onDismissRequest = { retryScheduledId = null },
+            title = { Text(t("确认重试定时邮件")) },
+            text = { Text(t("上次发送的 SMTP 回执可能不确定，邮件可能已经送达。重试可能导致收件人收到重复邮件，是否继续？")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    retryScheduledId = null
+                    viewModel.retryScheduled(id)
+                }) { Text(t("确认重试")) }
+            },
+            dismissButton = { TextButton(onClick = { retryScheduledId = null }) { Text(t("取消")) } }
         )
     }
 }

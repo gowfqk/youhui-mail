@@ -55,7 +55,7 @@ object PushClient {
         return NotificationManagerCompat.from(context).areNotificationsEnabled()
     }
 
-    /** 登录成功后调用：必要时请求通知权限，随后获取 FCM token 并登记设备 + 起周期任务。 */
+    /** 登录成功后调用：必要时请求通知权限，随后启用拉取回退并尝试登记 FCM。 */
     fun ensurePush(context: Context, locator: ServiceLocator) {
         val appContext = context.applicationContext
         if (!locator.tokenStore.hasToken) return // 未登录不启用
@@ -82,41 +82,55 @@ object PushClient {
         if (!notificationsEnabled(context)) return
         val store = locator.tokenStore
         val serverUrl = store.serverUrl ?: return
+        val sessionToken = store.token ?: return
+        if (!store.hasToken) return
+        // 拉取不依赖 Firebase 初始化、token 获取或设备登记（包括登记返回 503）。
+        ensureWorkScheduled(context)
+        enqueueSync(context)
         if (store.fcmToken.isNullOrBlank()) {
-            // 无 google-services.json 时 Firebase 未初始化，静默降级（仅周期拉取也起不来：无 FCM 不登记）
-            runCatching {
+            try {
                 val messaging = com.google.firebase.messaging.FirebaseMessaging.getInstance()
                 messaging.isAutoInitEnabled = true
                 messaging.token.addOnSuccessListener { token ->
-                    if (!token.isNullOrBlank()) {
+                    if (!token.isNullOrBlank() && store.hasToken &&
+                        store.serverUrl == serverUrl && store.token == sessionToken) {
                         store.fcmToken = token
-                        scope.launch { registerAndSchedule(context, store, serverUrl, locator) }
+                        scope.launch { registerDevice(context, store, serverUrl, sessionToken, locator) }
                     }
                 }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (_: IllegalStateException) {
+                // 无 google-services.json 时 Firebase 未初始化；拉取回退已启用。
             }
         } else {
-            scope.launch { registerAndSchedule(context, store, serverUrl, locator) }
+            scope.launch { registerDevice(context, store, serverUrl, sessionToken, locator) }
         }
     }
 
-    private suspend fun registerAndSchedule(context: Context, store: com.youhui.mail.data.local.TokenStore, serverUrl: String, locator: ServiceLocator) {
-        if (!notificationsEnabled(context)) return
+    private suspend fun registerDevice(context: Context, store: com.youhui.mail.data.local.TokenStore, serverUrl: String, sessionToken: String, locator: ServiceLocator) {
+        fun isCurrentSession() = store.hasToken && store.serverUrl == serverUrl && store.token == sessionToken
+        if (!notificationsEnabled(context) || !isCurrentSession()) return
         val fcmToken = store.fcmToken ?: return
         val deviceId = store.deviceId
         val settings = prefs(context)
-        val fingerprint = sha256(serverUrl + "\n" + fcmToken + "\n" + (store.token ?: ""))
+        val fingerprint = sha256(serverUrl + "\n" + fcmToken + "\n" + sessionToken)
         val registrationKey = "registration:" + sha256(serverUrl)
-        val cursorKey = cursorKey(serverUrl)
         if (settings.getString(registrationKey, "") != fingerprint) {
-            // 登记失败（503=服务端 FCM 未配置、网络错误等）均静默：周期拉取仍可作回退
-            runCatching {
-                val response = locator.api().registerPushDevice(PushDeviceReq(deviceId, fcmToken))
-                // 首次登记时以服务器当前游标为基线，避免把历史事件全部提示一遍
-                if (!settings.contains(cursorKey)) settings.edit().putLong(cursorKey, response.cursor).apply()
-                settings.edit().putString(registrationKey, fingerprint).apply()
+            // 登记仅负责 FCM 唤醒链路；游标基线由拉取 Worker 独立初始化。
+            try {
+                val api = locator.api()
+                if (!isCurrentSession()) return
+                api.registerPushDevice(PushDeviceReq(deviceId, fcmToken))
+                if (isCurrentSession() && store.fcmToken == fcmToken) {
+                    settings.edit().putString(registrationKey, fingerprint).apply()
+                }
+            } catch (_: retrofit2.HttpException) {
+                // 包括 503：保留未登记状态，下次 bootstrap 可重试；拉取不受影响。
+            } catch (_: java.io.IOException) {
+                // 网络恢复后可重试登记；拉取由 WorkManager 独立重试。
             }
         }
-        ensureWorkScheduled(context)
     }
 
     /** FCM 唤醒的一次性同步入队（由 PushMessagingService 调用）。 */

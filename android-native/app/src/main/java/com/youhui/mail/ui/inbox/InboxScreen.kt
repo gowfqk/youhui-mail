@@ -241,11 +241,38 @@ fun InboxScreen(
             if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (state.fromCache && !state.loading) {
                 Text(
-                    if (I18n.lang == I18n.EN) "Offline cache (${state.messages.size} messages, shown when the server is unreachable)" else "离线缓存（${state.messages.size} 封，无法连接服务器时显示）",
+                    if (state.query.isNotBlank()) {
+                        if (I18n.lang == I18n.EN) "Includes offline results · Searches cached headers only, not full message bodies"
+                        else "含离线结果 · 仅搜索已缓存的邮件头，不搜索完整正文"
+                    } else {
+                        if (I18n.lang == I18n.EN) "Includes offline cache · Cached messages may be incomplete or out of date"
+                        else "含离线缓存 · 已缓存的邮件可能不完整或不是最新状态"
+                    },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.tertiary,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
                 )
+            }
+
+            if (state.syncWarnings.isNotEmpty()) {
+                Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState()).padding(horizontal = 12.dp)) {
+                        state.syncWarnings.forEach { (accountId, warning) ->
+                            val label = state.accounts.firstOrNull { it.first == accountId }?.second
+                                ?: if (accountId == "all") t("全部邮箱") else accountId
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "$label · $warning",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f).padding(vertical = 6.dp)
+                                )
+                                TextButton(onClick = { viewModel.refresh() }, enabled = !state.loading) {
+                                    Text(if (I18n.lang == I18n.EN) "Retry sync" else "重试同步")
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             PullToRefreshBox(
@@ -255,7 +282,17 @@ fun InboxScreen(
             ) {
                 if (state.messages.isEmpty() && !state.loading) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(if (state.error == null) t("暂无邮件") else state.error ?: "", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            when {
+                                state.syncWarnings.isNotEmpty() -> if (I18n.lang == I18n.EN)
+                                    "Sync incomplete. Retry above; cached results may be unavailable or not match this view."
+                                    else "同步未完成，请在上方重试；缓存可能不可用或没有符合当前条件的邮件。"
+                                state.fromCache -> if (I18n.lang == I18n.EN) "No matching cached messages" else "没有符合条件的已缓存邮件"
+                                else -> state.error ?: t("暂无邮件")
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.padding(24.dp)
+                        )
                     }
                 } else if (visibleMessages.isEmpty() && !state.loading) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

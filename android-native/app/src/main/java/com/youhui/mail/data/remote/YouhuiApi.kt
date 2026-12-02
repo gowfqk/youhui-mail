@@ -112,6 +112,9 @@ interface YouhuiApi {
     @DELETE("api/scheduled/{id}")
     suspend fun cancelScheduled(@Path("id") id: Long): OkDto
 
+    @POST("api/scheduled/{id}/retry")
+    suspend fun retryScheduled(@Path("id") id: Long): OkDto
+
     // ---- A2 附件流式下载 ----
     @Streaming
     @GET("api/message/{accountId}/{uid}/attachment/{index}")

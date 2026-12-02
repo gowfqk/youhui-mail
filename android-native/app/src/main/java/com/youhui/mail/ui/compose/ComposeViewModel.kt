@@ -38,7 +38,9 @@ data class ComposeUiState(
     val savingDraft: Boolean = false,
     val scheduledItems: List<ScheduledItemDto> = emptyList(),
     val scheduledLoading: Boolean = false,
+    val scheduledActionIds: Set<Long> = emptySet(),
     val replaceDraftUid: Long? = null,
+    val replaceDraftAccountId: String? = null,
     val error: String? = null,
     val notice: String? = null,
     val accountsLoaded: Boolean = false
@@ -122,6 +124,7 @@ class ComposeViewModel(
                 text = initialText,
                 selectedAccountId = selected,
                 replaceDraftUid = draft.replaceUid,
+                replaceDraftAccountId = draft.accountId,
                 attachments = preloaded
             )
             return
@@ -245,8 +248,8 @@ class ComposeViewModel(
     fun clearError() { _state.value = _state.value.copy(error = null) }
     fun clearNotice() { _state.value = _state.value.copy(notice = null) }
 
-    private suspend fun encodeAttachments(context: Context): List<SendAttachmentReq> = withContext(Dispatchers.IO) {
-        _state.value.attachments.map { item ->
+    private suspend fun encodeAttachments(context: Context, attachments: List<PickedAttachment>): List<SendAttachmentReq> = withContext(Dispatchers.IO) {
+        attachments.map { item ->
             val encoded = item.base64Content ?: run {
                 val uri = item.uri ?: throw java.io.IOException("附件无效")
                 val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
@@ -264,6 +267,7 @@ class ComposeViewModel(
     /** 发送；成功后返回 true（由界面负责返回）。 */
     suspend fun sendFrom(context: Context): Boolean {
         val current = _state.value
+        if (current.sending || current.savingDraft) return false
         val accountId = current.selectedAccountId ?: run {
             _state.value = current.copy(error = "请选择发件邮箱。")
             return false
@@ -278,7 +282,7 @@ class ComposeViewModel(
         }
         _state.value = current.copy(sending = true, error = null)
         return try {
-            val attachments = encodeAttachments(context)
+            val attachments = encodeAttachments(context, current.attachments)
             repository.send(
                 SendReq(
                     accountId = accountId,
@@ -289,7 +293,8 @@ class ComposeViewModel(
                     text = current.text,
                     inReplyTo = current.reply?.inReplyTo,
                     references = current.reply?.references,
-                    attachments = attachments
+                    attachments = attachments,
+                    replaceUid = current.replaceDraftUid.takeIf { current.replaceDraftAccountId == accountId }
                 )
             )
             clearLocalDraft()
@@ -312,7 +317,7 @@ class ComposeViewModel(
         _state.value = current.copy(savingDraft = true, error = null)
         viewModelScope.launch {
             try {
-                val attachments = encodeAttachments(context)
+                val attachments = encodeAttachments(context, current.attachments)
                 val res = repository.saveDraft(
                     DraftReq(
                         accountId = accountId,
@@ -324,14 +329,16 @@ class ComposeViewModel(
                         inReplyTo = current.reply?.inReplyTo,
                         references = current.reply?.references,
                         attachments = attachments,
-                        replaceUid = current.replaceDraftUid
+                        replaceUid = current.replaceDraftUid.takeIf { current.replaceDraftAccountId == accountId }
                     )
                 )
                 clearLocalDraft()
                 _state.value = _state.value.copy(
                     savingDraft = false,
-                    replaceDraftUid = res.message?.uid ?: current.replaceDraftUid,
-                    notice = "草稿已保存到邮箱草稿箱。"
+                    replaceDraftUid = res.uid,
+                    replaceDraftAccountId = accountId,
+                    notice = listOf(res.message.ifBlank { "草稿已保存到邮箱草稿箱。" }, res.warning)
+                        .filter { it.isNotBlank() }.joinToString("\n")
                 )
             } catch (e: Exception) {
                 _state.value = _state.value.copy(savingDraft = false, error = e.toUserMessage())
@@ -342,6 +349,7 @@ class ComposeViewModel(
     /** 安排定时发送。 */
     suspend fun scheduleAt(context: Context, scheduledAtMillis: Long): Boolean {
         val current = _state.value
+        if (current.sending || current.savingDraft) return false
         val accountId = current.selectedAccountId ?: run {
             _state.value = current.copy(error = "请选择发件邮箱。")
             return false
@@ -356,7 +364,7 @@ class ComposeViewModel(
         }
         _state.value = current.copy(sending = true, error = null)
         return try {
-            val attachments = encodeAttachments(context)
+            val attachments = encodeAttachments(context, current.attachments)
             repository.scheduleEmail(
                 ScheduleReq(
                     accountId = accountId,
@@ -393,6 +401,10 @@ class ComposeViewModel(
     }
 
     fun cancelScheduled(id: Long) {
+        val current = _state.value
+        val item = current.scheduledItems.firstOrNull { it.id == id } ?: return
+        if (item.effectiveStatus !in setOf("pending", "failed") || id in current.scheduledActionIds) return
+        _state.value = current.copy(scheduledActionIds = current.scheduledActionIds + id)
         viewModelScope.launch {
             try {
                 repository.cancelScheduled(id)
@@ -400,6 +412,27 @@ class ComposeViewModel(
                 loadScheduled()
             } catch (e: Exception) {
                 _state.value = _state.value.copy(error = e.toUserMessage())
+            } finally {
+                _state.value = _state.value.copy(scheduledActionIds = _state.value.scheduledActionIds - id)
+            }
+        }
+    }
+
+    /** 仅在界面确认 SMTP 回执不确定可能导致重复发送后调用。 */
+    fun retryScheduled(id: Long) {
+        val current = _state.value
+        val item = current.scheduledItems.firstOrNull { it.id == id } ?: return
+        if (item.effectiveStatus != "failed" || id in current.scheduledActionIds) return
+        _state.value = current.copy(scheduledActionIds = current.scheduledActionIds + id)
+        viewModelScope.launch {
+            try {
+                repository.retryScheduled(id)
+                _state.value = _state.value.copy(notice = "定时邮件已安排重试。")
+                loadScheduled()
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(error = e.toUserMessage())
+            } finally {
+                _state.value = _state.value.copy(scheduledActionIds = _state.value.scheduledActionIds - id)
             }
         }
     }

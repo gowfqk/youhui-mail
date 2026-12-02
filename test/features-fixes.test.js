@@ -284,6 +284,19 @@ test('Server endpoints: scheduled text/body, signatures, sessions, password chan
     assert.equal(schedList.status, 200);
     assert.deepEqual(schedList.data.scheduled, []);
 
+    // 定时邮件：只有失败记录可重试；不存在或非失败状态返回 409，删除同样拒绝
+    const retryMissing = await apiFetch('/api/scheduled/999/retry', { method: 'POST' });
+    assert.equal(retryMissing.status, 409);
+    const deleteMissing = await apiFetch('/api/scheduled/999', { method: 'DELETE' });
+    assert.equal(deleteMissing.status, 404);
+
+    // 草稿必须有有效发件账户
+    const draftMissingAcc = await apiFetch('/api/drafts', {
+      method: 'POST',
+      body: JSON.stringify({ accountId: 'none', to: 'a@b.c', subject: 'Draft', text: 'Body' })
+    });
+    assert.equal(draftMissingAcc.status, 404);
+
     // Folder empty guard & batch action guard
     const badEmpty = await apiFetch('/api/folder/empty', { method: 'POST', body: JSON.stringify({ folder: 'INBOX', accountId: 'all' }) });
     assert.equal(badEmpty.status, 400);

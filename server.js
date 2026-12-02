@@ -127,8 +127,16 @@ addMissingColumns('identity_oauth_states', {
 // 定时发送补充列（守卫式迁移，兼容旧库）：密送、回复线程头、加密附件
 addMissingColumns('scheduled_emails', {
   bcc: "TEXT DEFAULT ''", in_reply_to: "TEXT DEFAULT ''",
-  references_header: "TEXT DEFAULT ''", attachments_encrypted: "TEXT DEFAULT ''"
+  references_header: "TEXT DEFAULT ''", attachments_encrypted: "TEXT DEFAULT ''",
+  status: "TEXT NOT NULL DEFAULT 'pending'", last_error: "TEXT NOT NULL DEFAULT ''"
 });
+function recoverScheduledStates() {
+  // 旧版本把重试耗尽的邮件也填了 sent_at；不能继续将它们显示为成功。
+  db.prepare("UPDATE scheduled_emails SET status = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'sent' END, sent_at = CASE WHEN attempts >= 3 THEN NULL ELSE sent_at END, last_error = CASE WHEN attempts >= 3 AND last_error = '' THEN '多次发送失败，已停止自动重试。' ELSE last_error END WHERE status = 'pending' AND sent_at IS NOT NULL").run();
+  // 崩溃时无法确认 SMTP 是否已收件，暂停并要求用户核实后重试，避免自动重复投递。
+  db.prepare("UPDATE scheduled_emails SET status = 'failed', last_error = '发送过程被中断，请先核实收件情况，再决定是否重试。' WHERE status = 'sending'").run();
+}
+recoverScheduledStates();
 // 通知事件表的部分索引：必须在守卫迁移补列之后统一创建——
 // 全新库的主 schema 里 wxpusher/fcm 列尚未通过 ALTER TABLE 补齐，提前引用会导致启动失败
 db.exec(`
@@ -2050,7 +2058,13 @@ app.post('/api/backup/restore', auth, express.raw({ type: 'application/octet-str
       if (missingTables.length || extraTables.length) throw new Error('备份文件与当前邮汇版本的数据库结构不一致。');
       for (const tableName of destinationTables) {
         if (!sourceTables.includes(tableName) || transientTables.has(tableName)) continue;
-        if (tableName !== 'notification_events' && JSON.stringify(backupTableColumns(db, tableName)) !== JSON.stringify(backupTableColumns(candidate, tableName))) {
+        if (tableName === 'scheduled_emails') {
+          const sourceColumns = backupTableColumns(candidate, tableName);
+          const sourceNames = new Set(sourceColumns.map((column) => column.name));
+          const compatibleColumns = backupTableColumns(db, tableName).filter((column) => !['status', 'last_error'].includes(column.name) || sourceNames.has(column.name));
+          if (JSON.stringify(compatibleColumns) !== JSON.stringify(sourceColumns)) throw new Error('备份文件的定时邮件表结构与当前版本不兼容。');
+          restoreSourceColumns.set(tableName, sourceColumns);
+        } else if (tableName !== 'notification_events' && JSON.stringify(backupTableColumns(db, tableName)) !== JSON.stringify(backupTableColumns(candidate, tableName))) {
           throw new Error('备份文件的数据库结构与当前版本不兼容。');
         }
         if (tableName === 'notification_events') {
@@ -2077,7 +2091,7 @@ app.post('/api/backup/restore', auth, express.raw({ type: 'application/octet-str
           if (transientTables.has(tableName) || !sourceTables.includes(tableName)) continue;
           const destinationColumns = backupTableColumns(db, tableName);
           const sourceNames = new Set((restoreSourceColumns.get(tableName) || []).map((column) => column.name));
-          const columns = (tableName === 'notification_events'
+          const columns = (restoreSourceColumns.has(tableName)
             ? destinationColumns.filter((column) => sourceNames.has(column.name))
             : destinationColumns).map((column) => quote(column.name)).join(',');
           const filter = tableName === 'app_preferences' ? " WHERE key <> '__system_restore_tx'" : '';
@@ -2086,6 +2100,7 @@ app.post('/api/backup/restore', auth, express.raw({ type: 'application/octet-str
         db.prepare('UPDATE main.notification_events SET webhook_pending=0,webhook_abandoned=1 WHERE webhook_pending=1').run();
         db.prepare('UPDATE main.notification_events SET wxpusher_pending=0,wxpusher_abandoned=1 WHERE wxpusher_pending=1').run();
         db.prepare('UPDATE main.notification_events SET fcm_pending=0,fcm_abandoned=1 WHERE fcm_pending=1').run();
+        recoverScheduledStates();
         db.prepare('INSERT INTO main.app_preferences (key,value) VALUES (?,?)').run('__system_restore_tx', transactionId);
       }).immediate();
       restoreCommitted = true;
@@ -2409,16 +2424,23 @@ function parseIncomingAttachments(incoming = []) {
     return { filename, contentType, buffer };
   });
 }
-// "已发送"/草稿的原始 MIME 用 nodemailer 的 buffer 流传输构造，与实际发送走同一 MIME 引擎，
-// 避免手工拼接头部折叠、附件编码等边界问题；Bcc 不传入，副本头不含密送对象。
+// "已发送"与草稿共用 MIME 引擎；只有草稿显式保留 Bcc，发送副本仍不暴露密送对象。
 const sentCopyComposer = nodemailer.createTransport({ streamTransport: 'buffer', buffer: true, newline: 'crlf', textEncoding: 'base64' });
-async function rawSentMessage({ email, label, to, cc, subject, text, messageId, inReplyTo, references, attachments = [] }) {
+async function rawSentMessage({ email, label, to, cc, bcc, subject, text, messageId, inReplyTo, references, attachments = [], keepBcc = false }) {
   const info = await sentCopyComposer.sendMail({
     from: { name: label, address: email }, to, cc, subject, text,
+    ...(keepBcc ? { bcc, keepBcc: true } : {}),
     messageId, inReplyTo, references,
     attachments: attachments.map((a) => ({ filename: a.filename, content: a.buffer, contentType: a.contentType }))
   });
   return info.message;
+}
+async function removeReplacedDraft(imap, folder, uid) {
+  const lock = await imap.getMailboxLock(folder);
+  try {
+    try { await imap.messageDelete(uid, { uid: true }); }
+    catch { await imap.messageFlagsAdd(uid, ['\\Deleted'], { uid: true }); }
+  } finally { lock.release(); }
 }
 app.post('/api/drafts', auth, async (req, res) => {
   try {
@@ -2426,30 +2448,39 @@ app.post('/api/drafts', auth, async (req, res) => {
     if (!account) return res.status(404).json({ error: '请选择发件邮箱。' });
     const to = String(req.body?.to || '').slice(0, 5000);
     const cc = String(req.body?.cc || '').slice(0, 5000);
+    const bcc = String(req.body?.bcc || '').slice(0, 5000);
     const subject = String(req.body?.subject || '').slice(0, 998);
     const body = String(req.body?.text ?? req.body?.body ?? '').slice(0, 500_000);
-    if (!to.trim() && !subject.trim() && !body.trim()) return res.status(400).json({ error: '草稿内容不能全部为空。' });
     const attachments = parseIncomingAttachments(req.body?.attachments);
+    if (![to, cc, bcc, subject, body].some((value) => value.trim()) && !attachments.length) return res.status(400).json({ error: '草稿内容不能全部为空。' });
     const replaceUid = Number(req.body?.replaceUid || 0);
-    await withFreshAccount(account, async (fresh) => withImapClient(fresh, async (imap) => {
-      const mailboxes = await listMailboxes(fresh);
-      const draftsFolder = findFolder(mailboxes, 'Drafts');
+    const saved = await withFreshAccount(account, async (fresh) => withImapClient(fresh, async (imap) => {
+      const draftsFolder = findFolder(await listMailboxes(fresh), 'Drafts');
       if (!draftsFolder) throw new Error('此邮箱没有可识别的草稿文件夹。');
+      const messageId = `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`;
       const source = await rawSentMessage({
-        email: fresh.email, label: fresh.label, to, cc, subject, text: body,
-        messageId: `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`,
-        inReplyTo: req.body?.inReplyTo || undefined, references: req.body?.references || undefined, attachments
+        email: fresh.email, label: fresh.label, to, cc, bcc, keepBcc: true, subject, text: body,
+        messageId, inReplyTo: req.body?.inReplyTo || undefined, references: req.body?.references || undefined, attachments
       });
-      await imap.append(draftsFolder, source, ['\\Draft', '\\Seen']);
-      if (Number.isInteger(replaceUid) && replaceUid > 0) {
+      const appended = await imap.append(draftsFolder, source, ['\\Draft', '\\Seen']);
+      let uid = Number(appended?.uid) || null;
+      // 不支持 UIDPLUS 的服务器可通过本次唯一 Message-ID 找回 UID。
+      if (!uid) {
         const lock = await imap.getMailboxLock(draftsFolder);
         try {
-          try { await imap.messageDelete(replaceUid, { uid: true }); }
-          catch { await imap.messageFlagsAdd(replaceUid, ['\\Deleted'], { uid: true }); }
-        } finally { lock.release(); }
+          const matches = await imap.search({ header: { 'message-id': messageId } }, { uid: true });
+          if (Array.isArray(matches) && matches.length === 1) uid = Number(matches[0]) || null;
+        } catch {} finally { lock.release(); }
       }
+      let warning = uid ? '' : '草稿已保存，但服务器未返回 UID；请从草稿箱重新打开后继续编辑，以免重复保存。';
+      // 先确认新草稿存在，才删除旧草稿；失败不应把一次已完成的 APPEND 报成失败并诱发重试。
+      if (uid && Number.isSafeInteger(replaceUid) && replaceUid > 0 && replaceUid !== uid) {
+        try { await removeReplacedDraft(imap, draftsFolder, replaceUid); }
+        catch { warning = '新草稿已保存，但旧草稿未能删除，请在草稿箱核实。'; }
+      }
+      return { uid, folder: draftsFolder, warning };
     }));
-    res.json({ ok: true, message: '草稿已保存到邮箱草稿箱。' });
+    res.json({ ok: true, message: '草稿已保存到邮箱草稿箱。', ...saved });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 app.post('/api/send', auth, async (req, res) => {
@@ -2480,9 +2511,20 @@ app.post('/api/send', auth, async (req, res) => {
           return true;
         });
       } catch (error) { console.error('Sent copy save:', safeError(error)); }
-      return { sentCopySaved };
+      let draftWarning = '';
+      const replaceUid = Number(req.body?.replaceUid || 0);
+      if (Number.isSafeInteger(replaceUid) && replaceUid > 0) {
+        try {
+          await withImapClient(fresh, async (imap) => {
+            const folder = findFolder(await listMailboxes(fresh), 'Drafts');
+            if (!folder) throw new Error('没有可识别的草稿文件夹。');
+            await removeReplacedDraft(imap, folder, replaceUid);
+          });
+        } catch { draftWarning = '邮件已发送，但原草稿未能删除，请勿重复发送。'; }
+      }
+      return { sentCopySaved, draftWarning };
     });
-    res.json({ ok: true, sentCopySaved: sendResult.sentCopySaved, message: '邮件已发送。', warning: sendResult.sentCopySaved ? '' : '邮件已发送，但此邮箱的“已发送”副本未能自动保存。' });
+    res.json({ ok: true, sentCopySaved: sendResult.sentCopySaved, message: '邮件已发送。', warning: [sendResult.sentCopySaved ? '' : '邮件已发送，但此邮箱的“已发送”副本未能自动保存。', sendResult.draftWarning].filter(Boolean).join(' ') });
   } catch (error) { res.status(400).json({ error: safeError(error) }); }
 });
 
@@ -2517,7 +2559,7 @@ app.post('/api/schedule', auth, async (req, res) => {
 });
 app.get('/api/scheduled', auth, (req, res) => {
   const rows = db.prepare(`SELECT s.id, s.account_id, s.to_addr, s.cc, s.bcc, s.subject, s.scheduled_at, s.sent_at,
-    s.attachments_encrypted, a.label AS account_label, a.email AS account_email
+    s.status, s.attempts, s.last_error, s.attachments_encrypted, a.label AS account_label, a.email AS account_email
     FROM scheduled_emails s JOIN accounts a ON a.id = s.account_id ORDER BY s.scheduled_at ASC LIMIT 100`).all();
   res.json({ scheduled: rows.map((r) => {
     let attachmentCount = 0;
@@ -2525,30 +2567,39 @@ app.get('/api/scheduled', auth, (req, res) => {
     return {
       id: r.id, accountId: r.account_id, to: r.to_addr, cc: r.cc, bcc: r.bcc || '',
       subject: r.subject, scheduledAt: r.scheduled_at, sentAt: r.sent_at,
+      status: r.status, attempts: r.attempts, lastError: r.last_error,
       attachmentCount, accountLabel: r.account_label, accountEmail: r.account_email
     };
   }) });
 });
 app.delete('/api/scheduled/:id', auth, (req, res) => {
-  const result = db.prepare('DELETE FROM scheduled_emails WHERE id = ? AND sent_at IS NULL').run(Number(req.params.id));
-  if (!result.changes) return res.status(404).json({ error: '找不到该定时邮件或已发送。' });
+  const result = db.prepare("DELETE FROM scheduled_emails WHERE id = ? AND sent_at IS NULL AND status IN ('pending','failed')").run(Number(req.params.id));
+  if (!result.changes) return res.status(404).json({ error: '找不到该定时邮件，或邮件正在发送/已发送。' });
+  res.json({ ok: true });
+});
+app.post('/api/scheduled/:id/retry', auth, (req, res) => {
+  const result = db.prepare("UPDATE scheduled_emails SET status = 'pending', attempts = 0, last_error = '', scheduled_at = ? WHERE id = ? AND status = 'failed' AND sent_at IS NULL").run(Date.now(), Number(req.params.id));
+  if (!result.changes) return res.status(409).json({ error: '只有发送失败的定时邮件可以重试。' });
   res.json({ ok: true });
 });
 
+let scheduledDeliveryActive = false;
 async function deliverScheduledEmails() {
-  const due = db.prepare('SELECT s.*, a.imap_host, a.smtp_host FROM scheduled_emails s JOIN accounts a ON a.id = s.account_id WHERE s.sent_at IS NULL AND s.scheduled_at <= ? ORDER BY s.scheduled_at ASC LIMIT 5').all(Date.now());
+  if (scheduledDeliveryActive || restoreInProgress) return;
+  scheduledDeliveryActive = true;
+  try {
+  const due = db.prepare("SELECT s.* FROM scheduled_emails s WHERE s.sent_at IS NULL AND s.status = 'pending' AND s.scheduled_at <= ? ORDER BY s.scheduled_at ASC LIMIT 5").all(Date.now());
   for (const row of due) {
-    const account = getAccount(row.account_id);
-    if (!account) { db.prepare('UPDATE scheduled_emails SET sent_at = ? WHERE id = ?').run(Date.now(), row.id); continue; }
+    // 条件更新避免运行期间取消的邮件仍被发送，也防止定时器重入重复投递。
+    const claimed = db.prepare("UPDATE scheduled_emails SET status = 'sending' WHERE id = ? AND status = 'pending' AND sent_at IS NULL").run(row.id);
+    if (!claimed.changes) continue;
     try {
-      let attachments = [];
-      if (row.attachments_encrypted) {
-        try {
-          attachments = decrypt(row.attachments_encrypted).map((a) => ({
-            filename: a.filename, contentType: a.contentType, buffer: Buffer.from(a.content, 'base64')
-          }));
-        } catch {}
-      }
+      const account = getAccount(row.account_id);
+      if (!account) throw new Error('找不到发件邮箱。');
+      // 解密或附件格式校验失败必须中止，绝不能静默发送不完整邮件。
+      const storedAttachments = row.attachments_encrypted ? decrypt(row.attachments_encrypted) : [];
+      if (!Array.isArray(storedAttachments)) throw new Error('定时邮件附件数据损坏，发送已停止。');
+      const attachments = parseIncomingAttachments(storedAttachments);
       await withFreshAccount(account, async (fresh) => {
         const messageId = `<${crypto.randomUUID()}@${fresh.email.split('@').at(-1)}>`;
         const transport = makeSmtp(fresh);
@@ -2576,13 +2627,15 @@ async function deliverScheduledEmails() {
           });
         } catch (error) { console.error('Scheduled sent copy save:', safeError(error)); }
       });
-      db.prepare('UPDATE scheduled_emails SET sent_at = ? WHERE id = ?').run(Date.now(), row.id);
+      db.prepare("UPDATE scheduled_emails SET sent_at = ?, status = 'sent', last_error = '' WHERE id = ?").run(Date.now(), row.id);
     } catch (error) {
       const attempts = row.attempts + 1;
-      if (attempts >= 3) { db.prepare('UPDATE scheduled_emails SET sent_at = ?, attempts = ? WHERE id = ?').run(Date.now(), attempts, row.id); console.warn(`Scheduled email ${row.id} abandoned after ${attempts} attempts`); }
-      else { db.prepare('UPDATE scheduled_emails SET attempts = ? WHERE id = ?').run(attempts, row.id); console.warn(`Scheduled email ${row.id} attempt ${attempts} failed`); }
+      db.prepare("UPDATE scheduled_emails SET status = ?, attempts = ?, last_error = ? WHERE id = ?")
+        .run(attempts >= 3 ? 'failed' : 'pending', attempts, safeError(error), row.id);
+      console.warn(`Scheduled email ${row.id} attempt ${attempts} failed`);
     }
   }
+  } finally { scheduledDeliveryActive = false; }
 }
 
 async function sendMcpMail(account, { to, cc = '', bcc = '', subject = '', text = '', inReplyTo = '', references = '' }) {

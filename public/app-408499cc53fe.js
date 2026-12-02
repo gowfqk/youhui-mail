@@ -1075,6 +1075,9 @@ async function translateEmail(detail) {
 }
 let composeDraftMinimized = false;
 let composeReplaceDraftUid = null;
+let composeReplaceDraftAccount = null;
+let composeDraftNeedsReopen = false;
+let composeActionPending = false;
 let composeLocalSaveTimer = null;
 function setComposeMinimized(minimized) {
   composeDraftMinimized = minimized;
@@ -1129,6 +1132,8 @@ function openCompose(options = {}) {
   composeReplyMeta = options.to && !options.editDraft ? { accountId: options.accountId || '', inReplyTo: options.inReplyTo || '', references: options.references || '' } : null;
   composeIsReply = Boolean(options.to && !options.editDraft);
   composeReplaceDraftUid = options.editDraft && options.replaceUid ? options.replaceUid : null;
+  composeReplaceDraftAccount = composeReplaceDraftUid ? options.accountId : null;
+  composeDraftNeedsReopen = false;
   composeFiles = Array.isArray(options.attachments) ? [...options.attachments] : []; renderComposeFiles();
   renderComposeAccounts(options.accountId || '');
   if (!hasExplicitOptions) {
@@ -1165,7 +1170,10 @@ $('#composeMinimizedBar')?.addEventListener('click', () => openCompose());
   $(sel)?.addEventListener('input', () => { clearTimeout(composeLocalSaveTimer); composeLocalSaveTimer = setTimeout(saveLocalComposeDraft, 300); });
 });
 $('#composeForm').addEventListener('submit', async (event) => {
-  event.preventDefault(); $('#composeError').classList.add('hidden');
+  event.preventDefault();
+  if (composeActionPending) return;
+  composeActionPending = true;
+  $('#composeError').classList.add('hidden');
   const button = $('#sendButton'); button.disabled = true; button.innerHTML = `<span class="spinner"></span>${L('正在发送…')}`;
   const detail = state.detail;
   const payload = { accountId:$('#composeFrom').value, to:$('#composeTo').value, cc:$('#composeCc').value, bcc:$('#composeBcc')?.value || '', subject:$('#composeSubject').value, text:$('#composeBody').value, attachments:composeFiles };
@@ -1181,15 +1189,18 @@ $('#composeForm').addEventListener('submit', async (event) => {
       setComposeMinimized(false); $('#composeDialog').close(); toast(L('定时发送已安排。')); composeFiles = []; renderComposeFiles();
       return;
     }
+    if (composeReplaceDraftAccount === payload.accountId) payload.replaceUid = composeReplaceDraftUid || undefined;
     const result = await api('/api/send', { method:'POST', body:JSON.stringify(payload) });
     clearLocalComposeDraft(); composeReplaceDraftUid = null;
     setComposeMinimized(false); $('#composeDialog').close(); toast(result.warning || result.message || L('邮件已发送。'), Boolean(result.warning)); composeFiles = []; renderComposeFiles();
     if (state.folder === 'Sent') await loadMessages();
   } catch (error) { $('#composeError').textContent = error.message; $('#composeError').classList.remove('hidden'); }
-  finally { button.disabled = false; button.innerHTML = `<span>${L('发送邮件')}</span><span>↗</span>`; }
+  finally { composeActionPending = false; button.disabled = false; button.innerHTML = `<span>${L('发送邮件')}</span><span>↗</span>`; }
 });
 $('#saveDraftButton')?.addEventListener('click', async () => {
-  const button = $('#saveDraftButton'); if (!button || button.disabled) return;
+  const button = $('#saveDraftButton'); if (!button || button.disabled || composeActionPending) return;
+  if (composeDraftNeedsReopen) return toast(L('请从草稿箱重新打开已保存的草稿后继续编辑。'), true);
+  composeActionPending = true;
   $('#composeError').classList.add('hidden');
   button.disabled = true; const prevText = button.textContent; button.textContent = L('正在保存…');
   try {
@@ -1203,18 +1214,20 @@ $('#saveDraftButton')?.addEventListener('click', async () => {
       attachments: composeFiles,
       inReplyTo: composeIsReply && composeReplyMeta ? composeReplyMeta.inReplyTo : '',
       references: composeIsReply && composeReplyMeta ? composeReplyMeta.references : '',
-      replaceUid: composeReplaceDraftUid || undefined
+      replaceUid: composeReplaceDraftAccount === $('#composeFrom').value ? composeReplaceDraftUid || undefined : undefined
     };
     const result = await api('/api/drafts', { method: 'POST', body: JSON.stringify(payload) });
-    if (result?.message?.uid) composeReplaceDraftUid = result.message.uid;
+    composeReplaceDraftUid = result.uid || null;
+    composeReplaceDraftAccount = payload.accountId;
+    composeDraftNeedsReopen = !result.uid;
     clearLocalComposeDraft();
-    toast(L('草稿已保存到邮箱草稿箱。'));
+    toast(result.warning || result.message || L('草稿已保存到邮箱草稿箱。'), Boolean(result.warning));
     if (state.folder === 'Drafts') await loadMessages();
   } catch (error) { $('#composeError').textContent = error.message; $('#composeError').classList.remove('hidden'); }
-  finally { button.disabled = false; button.textContent = prevText; }
+  finally { composeActionPending = false; button.disabled = false; button.textContent = prevText; }
 });
 $('#composeMinimize').addEventListener('click', () => { saveLocalComposeDraft(); setComposeMinimized(true); $('#composeDialog').close(); });
-$('#composeDialog [data-close="composeDialog"]')?.addEventListener('click', () => { clearLocalComposeDraft(); composeReplaceDraftUid = null; setComposeMinimized(false); });
+$('#composeDialog [data-close="composeDialog"]')?.addEventListener('click', () => { clearLocalComposeDraft(); composeReplaceDraftUid = null; composeReplaceDraftAccount = null; composeDraftNeedsReopen = false; setComposeMinimized(false); });
 $('#scheduleEnabled').addEventListener('change', (e) => { $('#scheduleTime').disabled = !e.target.checked; });
 $('#composeFiles').addEventListener('change', async (event) => {
   const files = [...event.target.files]; event.target.value = '';
@@ -2630,16 +2643,26 @@ async function openScheduledDialog() {
       return;
     }
     list.innerHTML = items.map((item) => {
-      const sent = Boolean(item.sentAt);
+      // 兼容旧版本服务端：没有 status 时按 sentAt 推断
+      const status = item.status || (item.sentAt ? 'sent' : 'pending');
+      const stateLabel = { sent: L('已发送'), sending: L('正在发送'), failed: L('发送失败'), pending: L('等待发送') }[status] || L('等待发送');
       const timeText = dateLong(item.sentAt || item.scheduledAt);
       const attBadge = item.attachmentCount ? `<span class="attachment-chip">⌑ ${item.attachmentCount}</span>` : '';
-      return `<article class="scheduled-item ${sent ? 'sent' : ''}">
+      const reason = status === 'failed' && item.lastError ? `<small class="scheduled-error">${escapeHtml(item.lastError)}</small>` : '';
+      const actions = status === 'sent' ? `<span class="managed-badge">${L('已发送')}</span>`
+        : status === 'sending' ? `<span class="managed-badge">${L('正在发送')}</span>`
+        : `<div class="scheduled-actions">
+            ${status === 'failed' ? `<button class="button button-quiet" type="button" data-retry-scheduled="${escapeHtml(item.id)}">${L('重试发送')}</button>` : ''}
+            <button class="button button-quiet scheduled-cancel" type="button" data-cancel-scheduled="${escapeHtml(item.id)}">${L('取消定时')}</button>
+          </div>`;
+      return `<article class="scheduled-item ${status === 'sent' ? 'sent' : ''} ${status === 'failed' ? 'failed' : ''}">
         <div class="scheduled-item-main">
           <strong>${escapeHtml(item.subject || L('(无主题)'))}</strong>
           <small>${L('收件人：')}${escapeHtml(item.to)}${item.cc ? ` · Cc: ${escapeHtml(item.cc)}` : ''}${item.bcc ? ` · Bcc: ${escapeHtml(item.bcc)}` : ''}</small>
-          <small>${escapeHtml(item.accountLabel || item.accountEmail || '')} · ${sent ? L('已发送于 ') : L('预定于 ')}${escapeHtml(timeText)} ${attBadge}</small>
+          <small>${escapeHtml(item.accountLabel || item.accountEmail || '')} · ${status === 'sent' ? L('已发送于 ') : L('预定于 ')}${escapeHtml(timeText)} ${attBadge} · ${stateLabel}${item.attempts ? ` ${L('（已尝试 ') }${item.attempts}${L(' 次）')}` : ''}</small>
+          ${reason}
         </div>
-        ${sent ? `<span class="managed-badge">${L('已发送')}</span>` : `<button class="button button-quiet scheduled-cancel" type="button" data-cancel-scheduled="${escapeHtml(item.id)}">${L('取消定时')}</button>`}
+        ${actions}
       </article>`;
     }).join('');
     $$('[data-cancel-scheduled]', list).forEach((btn) => btn.addEventListener('click', async () => {
@@ -2647,6 +2670,19 @@ async function openScheduledDialog() {
       try {
         await api(`/api/scheduled/${encodeURIComponent(btn.dataset.cancelScheduled)}`, { method: 'DELETE' });
         toast(L('定时发送已取消。'));
+        await openScheduledDialog();
+      } catch (err) {
+        if (status) { status.textContent = err.message; status.classList.add('error'); }
+        btn.disabled = false;
+      }
+    }));
+    $$('[data-retry-scheduled]', list).forEach((btn) => btn.addEventListener('click', async () => {
+      // SMTP 可能已收件只是回执丢失，重试前必须由用户确认，避免重复投递
+      if (!confirm(L('发送过程可能已让收件人收到这封邮件。确认收件人未收到后再重试？'))) return;
+      btn.disabled = true;
+      try {
+        await api(`/api/scheduled/${encodeURIComponent(btn.dataset.retryScheduled)}/retry`, { method: 'POST' });
+        toast(L('已重新加入发送队列。'));
         await openScheduledDialog();
       } catch (err) {
         if (status) { status.textContent = err.message; status.classList.add('error'); }

@@ -2146,6 +2146,19 @@ html.dark .mail-body iframe,
   color: var(--yh-text-sec);
   overflow-wrap: anywhere;
 }
+.scheduled-item.failed {
+  border-color: var(--yh-danger-border);
+  background: var(--yh-danger-bg);
+}
+.scheduled-item-main .scheduled-error {
+  color: var(--yh-danger-text);
+}
+.scheduled-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: flex-end;
+}
 
 .sessions-head {
   display: flex;

@@ -10,8 +10,8 @@
   <link rel="manifest" href="/youhui-site-4b9015c3c807.webmanifest">
   <script src="/theme-init-85b398cb8bc2.js"></script>
   <title>邮汇 · 邮箱工作台</title>
-  <link rel="stylesheet" href="/style-2d7a5452757e.css">
-  <link rel="stylesheet" href="/redesign-theme-bb90f8322b8d.css">
+  <link rel="stylesheet" href="/style-2d34686927cf.css">
+  <link rel="stylesheet" href="/redesign-theme-312f98efcb1d.css">
   <link rel="stylesheet" href="/brand-icon-8631112507a5.css">
   <script src="/mail-list-cache-8bdcd4bc47fd.js" defer></script>
   <script src="/message-context-actions-d7ff3ca0c130.js" defer></script>
@@ -52,28 +52,31 @@
         <button id="mobileCloseSidebar" class="icon-button sidebar-close" aria-label="关闭侧栏">×</button>
       </div>
       <button id="composeButton" class="button compose-button"><span class="compose-plus">＋</span>写邮件</button>
-      <nav class="folder-nav" aria-label="邮件文件夹">
-        <button class="nav-item active" data-folder="INBOX"><span class="nav-icon">▣</span><span>收件箱</span><span id="inboxUnread" class="nav-count"></span></button>
-        <button class="nav-item" data-folder="Starred"><span class="nav-icon">☆</span><span>已加星标</span></button>
-        <button class="nav-item" data-folder="Sent"><span class="nav-icon">↗</span><span>已发送</span></button>
-        <button class="nav-item" data-folder="Drafts"><span class="nav-icon">▤</span><span>草稿</span></button>
-        <button class="nav-item" data-folder="Archive"><span class="nav-icon">▣</span><span>归档</span></button>
-        <button class="nav-item" data-folder="Spam"><span class="nav-icon">!</span><span>垃圾邮件</span></button>
-        <button class="nav-item" data-folder="Trash"><span class="nav-icon">⌫</span><span>已删除</span></button>
-      </nav>
-      <div id="customFolderNav" class="custom-folder-nav"></div>
-      <div class="sidebar-divider"></div>
-      <div class="section-label"><span>邮箱账户</span><button id="addAccountQuick" class="mini-add" aria-label="添加邮箱">＋</button></div>
-      <div id="accountNav" class="account-nav"></div>
-      <div class="sidebar-spacer"></div>
-      <div id="connectionHint" class="connection-hint"><span class="status-dot"></span><span>IMAP / SMTP · TLS 加密</span></div>
-      <div class="sidebar-prefs">
-        <button type="button" class="button button-quiet sidebar-pref-btn" data-lang-toggle title="Language / 语言">EN</button>
-        <button type="button" class="button button-quiet sidebar-pref-btn" data-theme-toggle title="深色 / 浅色模式">🌙</button>
+      <div class="sidebar-scroll">
+        <nav class="folder-nav" aria-label="邮件文件夹">
+          <button class="nav-item active" data-folder="INBOX"><span class="nav-icon">▣</span><span>收件箱</span><span id="inboxUnread" class="nav-count"></span></button>
+          <button class="nav-item" data-folder="Starred"><span class="nav-icon">☆</span><span>已加星标</span></button>
+          <button class="nav-item" data-folder="Sent"><span class="nav-icon">↗</span><span>已发送</span></button>
+          <button class="nav-item" data-folder="Drafts"><span class="nav-icon">▤</span><span>草稿</span></button>
+          <button class="nav-item" data-folder="Archive"><span class="nav-icon">▣</span><span>归档</span></button>
+          <button class="nav-item" data-folder="Spam"><span class="nav-icon">!</span><span>垃圾邮件</span></button>
+          <button class="nav-item" data-folder="Trash"><span class="nav-icon">⌫</span><span>已删除</span></button>
+        </nav>
+        <div id="customFolderNav" class="custom-folder-nav"></div>
+        <div class="sidebar-divider"></div>
+        <div class="section-label"><span>邮箱账户</span><button id="addAccountQuick" class="mini-add" aria-label="添加邮箱">＋</button></div>
+        <div id="accountNav" class="account-nav"></div>
       </div>
-      <button id="scheduledNavButton" class="nav-item" type="button"><span class="nav-icon">⏱</span><span>定时邮件</span></button>
-      <button id="manageAccountsButton" class="nav-item settings-item"><span class="nav-icon">⚙</span><span>设置</span></button>
-      <div class="sidebar-bottom"><span class="avatar avatar-small">邮</span><div><strong>私人工作台</strong><small>单用户 · 需密码解锁</small></div><button id="logoutButton" class="icon-button logout-button" title="锁定工作台" aria-label="锁定工作台">↪</button></div>
+      <div class="sidebar-footer">
+        <div id="connectionHint" class="connection-hint"><span class="status-dot"></span><span>IMAP / SMTP · TLS 加密</span></div>
+        <div class="sidebar-prefs">
+          <button type="button" class="button button-quiet sidebar-pref-btn" data-lang-toggle title="Language / 语言">EN</button>
+          <button type="button" class="button button-quiet sidebar-pref-btn" data-theme-toggle title="深色 / 浅色模式">🌙</button>
+        </div>
+        <button id="scheduledNavButton" class="nav-item" type="button"><span class="nav-icon">⏱</span><span>定时邮件</span></button>
+        <button id="manageAccountsButton" class="nav-item settings-item"><span class="nav-icon">⚙</span><span>设置</span></button>
+        <div class="sidebar-bottom"><span class="avatar avatar-small">邮</span><div><strong>私人工作台</strong><small>单用户 · 需密码解锁</small></div><button id="logoutButton" class="icon-button logout-button" title="锁定工作台" aria-label="锁定工作台">↪</button></div>
+      </div>
     </aside>
     <div id="sidebarShade" class="sidebar-shade"></div>
 

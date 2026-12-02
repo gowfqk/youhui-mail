@@ -2180,10 +2180,6 @@ html.dark .mail-body iframe,
   .session-row { flex-direction: column; align-items: stretch; }
 }
 
-.custom-folder-nav {
-  max-height: none;
-  overflow: visible;
-}
 .custom-folder-toggle {
   width: 100%;
   display: flex;
@@ -2229,8 +2225,6 @@ html.dark .mail-body iframe,
   display: flex;
   flex-direction: column;
   gap: 2px;
-  max-height: 220px;
-  overflow-y: auto;
 }
 .custom-folder-list.hidden {
   display: none;

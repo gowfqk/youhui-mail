@@ -2,15 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const stylesheet = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+const read = (relativePath) => readFileSync(new URL(relativePath, import.meta.url), 'utf8');
+const stylesheet = read('../public/style.css');
 
-test('mobile sidebar keeps settings reachable when many mailboxes are connected', () => {
-  const mobileShell = stylesheet.slice(stylesheet.indexOf('@media(max-width:800px){\n  .app-shell{height:100dvh;'));
+test('settings, scheduled mail and logout are outside the scrolling sidebar list', () => {
+  const sidebar = read('../public/index.html').match(/<aside id="sidebar"[^>]*>([\s\S]*?)<\/aside>/)?.[1];
+  const sections = sidebar?.match(/<div class="sidebar-scroll">([\s\S]*?)<div class="sidebar-footer">([\s\S]*)/);
+  assert.ok(sections, 'sidebar needs a scrolling list and a separate footer');
+  const [, list, footer] = sections;
+  for (const id of ['accountNav', 'customFolderNav', 'addAccountQuick']) assert.ok(list.includes(`id="${id}"`));
+  for (const id of ['manageAccountsButton', 'scheduledNavButton', 'logoutButton']) {
+    assert.ok(footer.includes(`id="${id}"`));
+    assert.ok(!list.includes(`id="${id}"`));
+  }
+});
 
-  // 侧栏保持单一滚动容器；账户/文件夹/自定义文件夹不再设内部滚动区，避免嵌套手势导致列表"看不到"
-  assert.match(mobileShell, /\.sidebar\{[^}]*overflow-y:auto/);
-  assert.match(mobileShell, /\.sidebar-spacer\{display:none\}/);
-  assert.match(mobileShell, /\.folder-nav,\.account-nav,\.custom-folder-nav\{flex:0 0 auto;max-height:none;overflow:visible\}/);
-  assert.match(mobileShell, /\.account-nav\{[^}]*overflow-y:visible/);
-  assert.match(mobileShell, /-webkit-overflow-scrolling:touch/);
+test('sidebar reserves space for its footer at all widths and can scroll in a short viewport', () => {
+  assert.match(stylesheet, /\.sidebar-scroll\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*overflow-y:\s*auto/);
+  assert.match(stylesheet, /\.sidebar-footer\s*\{[^}]*flex-shrink:\s*0/);
+  assert.match(stylesheet, /\.sidebar\s*\{[^}]*height:\s*100dvh;[^}]*overflow-y:\s*auto/);
+  assert.match(stylesheet, /\.app-shell \.sidebar\{[^}]*env\(safe-area-inset-bottom\)/);
+  const theme = read('../public/redesign-theme.css');
+  assert.doesNotMatch(stylesheet + theme, /\.(?:account-nav|custom-folder-nav|custom-folder-list)\s*\{[^}]*overflow(?:-y)?:\s*(?:auto|scroll)/,
+    'account and custom folder rows should scroll with the list, not in nested scroll containers');
 });
